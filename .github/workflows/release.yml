@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       include_ml:
-        description: "Preinstall optional ML packages in Windows Setup (.exe)"
+        description: "Preinstall optional ML packages in Desktop Setup installers"
         type: boolean
         required: false
         default: false
@@ -22,8 +22,10 @@ on:
         default: "all"
         options:
           - all
-          - cloud-only
+          - desktop-only
+          - macos-linux-only
           - windows-only
+          - cloud-only
 
 permissions:
   contents: write
@@ -31,7 +33,7 @@ permissions:
 jobs:
   build-windows-setup:
     name: Build Windows Setup (.exe)
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'cloud-only'
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == 'all' || inputs.targets == 'desktop-only' || inputs.targets == 'windows-only'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -186,9 +188,263 @@ jobs:
             }
           }
 
+  build-linux-setup:
+    name: Build Linux Desktop Setup (.run & .deb)
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == 'all' || inputs.targets == 'desktop-only' || inputs.targets == 'macos-linux-only'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 (build toolchain)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: computefabric/comm_server/package-lock.json
+
+      - name: Resolve version and target tag
+        id: meta
+        env:
+          CF_REF_TYPE: ${{ github.ref_type }}
+          CF_REF_NAME: ${{ github.ref_name }}
+          CF_INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG=""
+          if [[ "$CF_REF_TYPE" == "tag" ]]; then
+            TAG="$CF_REF_NAME"
+          elif [[ -n "$CF_INPUT_RELEASE_TAG" ]]; then
+            TAG="$CF_INPUT_RELEASE_TAG"
+          fi
+          TAG="$(printf '%s' "$TAG" | xargs)"
+
+          if [[ -n "$TAG" ]] && [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+
+          if [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          else
+            VERSION="$(grep -E '^version\s*=' computefabric/pyproject.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+            VERSION="${VERSION:-0.2.0}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid version format: $VERSION" >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$VERSION, tag=$TAG"
+
+      - name: Build self-contained Linux Desktop Setup (.run & .deb)
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
+          CF_INCLUDE_ML: ${{ inputs.include_ml }}
+        run: |
+          chmod +x computefabric/installer/linux/build_linux_installer.sh
+          EXTRA=()
+          if [[ "$CF_INCLUDE_ML" == "true" ]]; then
+            EXTRA+=(--include-ml)
+          fi
+          ./computefabric/installer/linux/build_linux_installer.sh --version "$CF_VERSION" "${EXTRA[@]}"
+
+      - name: End-to-end test Linux .run setup install, launch, and uninstall
+        run: |
+          TEST_DIR="$(mktemp -d)"
+          TEST_DATA="$(mktemp -d)"
+          TEST_WS="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR" "$TEST_DATA" "$TEST_WS"' EXIT
+
+          ./computefabric/dist/linux/ComputeFabric-Setup-linux-x86_64.run --install-dir "$TEST_DIR/app" --install-only
+          test -x "$TEST_DIR/app/bin/computefabric"
+
+          env -i HOME="$HOME" USER="${USER:-runner}" TMPDIR="/tmp" PATH="/usr/bin:/bin" \
+            CF_DATA_DIR="$TEST_DATA" CF_WORKSPACE_DIR="$TEST_WS" \
+            "$TEST_DIR/app/bin/computefabric" start --no-browser --port 19891 --workspace "$TEST_WS"
+
+          curl -fsS "http://127.0.0.1:19891/health" | grep -q '"ok"'
+
+          env -i HOME="$HOME" USER="${USER:-runner}" TMPDIR="/tmp" PATH="/usr/bin:/bin" \
+            CF_DATA_DIR="$TEST_DATA" CF_WORKSPACE_DIR="$TEST_WS" \
+            "$TEST_DIR/app/bin/computefabric" stop
+
+          ./computefabric/dist/linux/ComputeFabric-Setup-linux-x86_64.run --install-dir "$TEST_DIR/app" --uninstall
+          test ! -d "$TEST_DIR/app"
+
+      - name: End-to-end test Linux .deb setup install, launch, and uninstall
+        run: |
+          TEST_DATA="$(mktemp -d)"
+          TEST_WS="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DATA" "$TEST_WS"' EXIT
+
+          sudo dpkg -i computefabric/dist/linux/ComputeFabric-Setup-linux-amd64.deb
+          test -x /usr/local/bin/computefabric
+          test -f /usr/share/applications/computefabric.desktop
+
+          env -i HOME="$HOME" USER="${USER:-runner}" TMPDIR="/tmp" PATH="/usr/bin:/bin" \
+            CF_DATA_DIR="$TEST_DATA" CF_WORKSPACE_DIR="$TEST_WS" \
+            /usr/local/bin/computefabric start --no-browser --port 19892 --workspace "$TEST_WS"
+
+          curl -fsS "http://127.0.0.1:19892/health" | grep -q '"ok"'
+
+          env -i HOME="$HOME" USER="${USER:-runner}" TMPDIR="/tmp" PATH="/usr/bin:/bin" \
+            CF_DATA_DIR="$TEST_DATA" CF_WORKSPACE_DIR="$TEST_WS" \
+            /usr/local/bin/computefabric stop
+
+          sudo dpkg -r computefabric
+
+      - name: Upload Linux Desktop Setup artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ComputeFabric-Linux-Setup-${{ steps.meta.outputs.version }}
+          path: |
+            computefabric/dist/linux/ComputeFabric-Setup-linux-x86_64.run
+            computefabric/dist/linux/ComputeFabric-Setup-${{ steps.meta.outputs.version }}-linux-x86_64.run
+            computefabric/dist/linux/ComputeFabric-Setup-linux-amd64.deb
+            computefabric/dist/linux/computefabric_${{ steps.meta.outputs.version }}_amd64.deb
+            computefabric/dist/linux/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+      - name: Publish Linux Desktop Setup assets to GitHub Release
+        if: steps.meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_TAG: ${{ steps.meta.outputs.tag }}
+          CF_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          TAG="$CF_TAG"
+          VERSION="$CF_VERSION"
+          FILES=(
+            "computefabric/dist/linux/ComputeFabric-Setup-linux-x86_64.run"
+            "computefabric/dist/linux/ComputeFabric-Setup-${VERSION}-linux-x86_64.run"
+            "computefabric/dist/linux/ComputeFabric-Setup-linux-amd64.deb"
+            "computefabric/dist/linux/computefabric_${VERSION}_amd64.deb"
+            "computefabric/dist/linux/SHA256SUMS-linux.txt"
+          )
+
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${FILES[@]}" --clobber && break
+            else
+              (gh release create "$TAG" "${FILES[@]}" --title "ComputeFabric $TAG" --generate-notes || \
+                gh release upload "$TAG" "${FILES[@]}" --clobber) && break
+            fi
+            sleep 5
+          done
+
+  build-macos-setup:
+    name: Build macOS Setup (.dmg - ${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == 'all' || inputs.targets == 'desktop-only' || inputs.targets == 'macos-linux-only'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 (build toolchain)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: computefabric/comm_server/package-lock.json
+
+      - name: Resolve version and target tag
+        id: meta
+        env:
+          CF_REF_TYPE: ${{ github.ref_type }}
+          CF_REF_NAME: ${{ github.ref_name }}
+          CF_INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG=""
+          if [[ "$CF_REF_TYPE" == "tag" ]]; then
+            TAG="$CF_REF_NAME"
+          elif [[ -n "$CF_INPUT_RELEASE_TAG" ]]; then
+            TAG="$CF_INPUT_RELEASE_TAG"
+          fi
+          TAG="$(printf '%s' "$TAG" | xargs)"
+
+          if [[ -n "$TAG" ]] && [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+
+          if [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          else
+            VERSION="$(grep -E '^version[[:space:]]*=' computefabric/pyproject.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+            VERSION="${VERSION:-0.2.0}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid version format: $VERSION" >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$VERSION, tag=$TAG"
+
+      - name: Build and smoke-test self-contained macOS Setup (.dmg)
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
+          CF_ARCH: ${{ matrix.arch }}
+          CF_INCLUDE_ML: ${{ inputs.include_ml }}
+        run: |
+          chmod +x computefabric/installer/macos/build_macos_installer.sh
+          EXTRA=()
+          if [[ "$CF_INCLUDE_ML" == "true" ]]; then
+            EXTRA+=(--include-ml)
+          fi
+          ./computefabric/installer/macos/build_macos_installer.sh --arch "$CF_ARCH" --version "$CF_VERSION" "${EXTRA[@]}"
+
+      - name: Upload macOS Setup artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ComputeFabric-macOS-Setup-${{ matrix.arch }}-${{ steps.meta.outputs.version }}
+          path: |
+            computefabric/dist/macos/ComputeFabric-Setup-macos-${{ matrix.arch }}.dmg
+            computefabric/dist/macos/ComputeFabric-Setup-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.dmg
+            computefabric/dist/macos/SHA256SUMS-macos-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+      - name: Publish macOS Setup assets to GitHub Release
+        if: steps.meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_TAG: ${{ steps.meta.outputs.tag }}
+          CF_VERSION: ${{ steps.meta.outputs.version }}
+          CF_ARCH: ${{ matrix.arch }}
+        run: |
+          TAG="$CF_TAG"
+          VERSION="$CF_VERSION"
+          ARCH="$CF_ARCH"
+          FILES=(
+            "computefabric/dist/macos/ComputeFabric-Setup-macos-${ARCH}.dmg"
+            "computefabric/dist/macos/ComputeFabric-Setup-${VERSION}-macos-${ARCH}.dmg"
+            "computefabric/dist/macos/SHA256SUMS-macos-${ARCH}.txt"
+          )
+
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${FILES[@]}" --clobber && break
+            else
+              (gh release create "$TAG" "${FILES[@]}" --title "ComputeFabric $TAG" --generate-notes || \
+                gh release upload "$TAG" "${FILES[@]}" --clobber) && break
+            fi
+            sleep 5
+          done
+
   build-cloud-packages:
     name: Build Cloud & GPU Agent Packages (.run, .deb, .whl, npm)
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows-only'
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == 'all' || inputs.targets == 'cloud-only'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
