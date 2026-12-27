@@ -52,13 +52,17 @@ function execShellAsync(
   env: Record<string, string>,
   timeoutMs = HOOK_TIMEOUT_MS
 ): Promise<{ stdout: string; stderr: string }> {
+  const sanitizedParentEnv = { ...process.env };
+  delete sanitizedParentEnv.CF_CLUSTER_TOKEN;
+  delete sanitizedParentEnv.CF_PARAM_KEY;
+  delete sanitizedParentEnv.CF_NOTEBOOK_TOKEN;
   return new Promise((resolve, reject) => {
     exec(
       command,
       {
         timeout: timeoutMs,
         windowsHide: true,
-        env: { ...process.env, ...env },
+        env: { ...sanitizedParentEnv, ...env },
       },
       (err, stdout, stderr) => {
         if (err) {

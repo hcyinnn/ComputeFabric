@@ -42,10 +42,14 @@ def _load_or_create_cluster_token(data_dir: str) -> str:
             pass
     generated = secrets.token_hex(32)
     try:
-        with open(tok_file, "w", encoding="utf-8") as fh:
-            fh.write(generated + "\n")
         if os.name != "nt":
+            fd = os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(generated + "\n")
             os.chmod(tok_file, 0o600)
+        else:
+            with open(tok_file, "w", encoding="utf-8") as fh:
+                fh.write(generated + "\n")
     except OSError:
         pass
     return generated
@@ -172,13 +176,17 @@ def read_runtime_state(data_dir: str = None):
 def write_runtime_state(state: dict, data_dir: str = None):
     rf = get_runtime_file(data_dir)
     os.makedirs(os.path.dirname(rf), exist_ok=True)
-    with open(rf, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
     if os.name != "nt":
+        fd = os.open(rf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
         try:
             os.chmod(rf, 0o600)
         except OSError:
             pass
+    else:
+        with open(rf, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
 
 
 def _pid_alive(pid) -> bool:

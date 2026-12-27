@@ -183,7 +183,17 @@ function collectCandidatePythons() {
 
 function downloadFile(url, destPath, redirectsLeft = 6) {
   return new Promise((resolve, reject) => {
-    const isHttps = url.startsWith('https:');
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return reject(new Error(`Invalid download URL: ${url}`));
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const allowHttp = process.env.CF_ALLOW_INSECURE_HTTP === 'true';
+    if (!isHttps && !(allowHttp && parsed.protocol === 'http:')) {
+      return reject(new Error(`Refused insecure download URL (HTTPS required): ${url}`));
+    }
     const mod = isHttps ? https : http;
     const req = mod.get(url, { headers: { 'User-Agent': `computefabric-agent/${PKG.version}` }, timeout: 30000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -232,21 +242,61 @@ function sha256File(filePath) {
   return hash.digest('hex').toLowerCase();
 }
 
-function ensureAgentInPython(pyExe, env, installGpuPkg, isPep668 = false) {
+async function ensureAgentInPython(pyExe, env, installGpuPkg, isPep668 = false) {
   if (isPep668) {
     throw new Error(
       `${pyExe} is externally managed (PEP 668). Activate a venv/Conda GPU environment or omit --python to use the isolated agent runtime.`
     );
   }
-  const pkgSpec =
-    process.env.CF_CLOUD_PACKAGE_URL ||
-    `${DEFAULT_RELEASE_BASE}/computefabric_cloud-${PKG.version}-py3-none-any.whl`;
-  console.error(`[computefabric-agent] Installing computefabric-cloud into ${pyExe}...`);
-  const pipArgs = ['-m', 'pip', 'install', '--upgrade', pkgSpec];
-  if (installGpuPkg) pipArgs.push('nvidia-ml-py>=12.0');
-  const r = spawnSync(pyExe, pipArgs, { env, stdio: 'inherit' });
-  if (r.status !== 0) {
-    throw new Error(`pip install failed (exit code ${r.status}).`);
+  const wheelName = `computefabric_cloud-${PKG.version}-py3-none-any.whl`;
+  const customPkg = (process.env.CF_CLOUD_PACKAGE_URL || '').trim();
+  const isRemoteUrl = !customPkg || /^https?:\/\//i.test(customPkg);
+
+  if (!isRemoteUrl) {
+    console.error(`[computefabric-agent] Installing computefabric-cloud into ${pyExe}...`);
+    const pipArgs = ['-m', 'pip', 'install', '--upgrade', customPkg];
+    if (installGpuPkg) pipArgs.push('nvidia-ml-py>=12.0');
+    const r = spawnSync(pyExe, pipArgs, { env, stdio: 'inherit' });
+    if (r.status !== 0) {
+      throw new Error(`pip install failed (exit code ${r.status}).`);
+    }
+    return;
+  }
+
+  const pkgUrl = customPkg || `${DEFAULT_RELEASE_BASE}/${wheelName}`;
+  const fileName = path.basename(new URL(pkgUrl).pathname) || wheelName;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-whl-dl-'));
+  try {
+    if (process.platform !== 'win32') fs.chmodSync(tmpDir, 0o700);
+    const localPkgPath = path.join(tmpDir, fileName);
+    console.error(`[computefabric-agent] Downloading ${pkgUrl}...`);
+    await downloadFile(pkgUrl, localPkgPath);
+
+    if (process.env.CF_SKIP_SHA256 !== 'true' && pkgUrl.startsWith(DEFAULT_RELEASE_BASE)) {
+      const sumsUrl = `${DEFAULT_RELEASE_BASE}/SHA256SUMS-cloud.txt`;
+      const sumsPath = path.join(tmpDir, 'SHA256SUMS-cloud.txt');
+      await downloadFile(sumsUrl, sumsPath);
+      const sumsText = fs.readFileSync(sumsPath, 'utf8');
+      const line = sumsText.split(/\r?\n/).find((l) => l.trim().endsWith(` ${fileName}`));
+      if (!line) {
+        throw new Error(`Checksum entry for ${fileName} not found in SHA256SUMS-cloud.txt`);
+      }
+      const expected = line.trim().split(/\s+/)[0].toLowerCase();
+      const actual = sha256File(localPkgPath);
+      if (actual !== expected) {
+        throw new Error(`SHA-256 verification failed for ${fileName} (expected ${expected}, got ${actual})`);
+      }
+    }
+
+    console.error(`[computefabric-agent] Installing computefabric-cloud into ${pyExe}...`);
+    const pipArgs = ['-m', 'pip', 'install', '--upgrade', localPkgPath];
+    if (installGpuPkg) pipArgs.push('nvidia-ml-py>=12.0');
+    const r = spawnSync(pyExe, pipArgs, { env, stdio: 'inherit' });
+    if (r.status !== 0) {
+      throw new Error(`pip install failed (exit code ${r.status}).`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -303,7 +353,7 @@ async function ensureStandaloneLinuxAgent(env) {
   return path.join(AGENT_HOME, 'bin', 'cf-cloud-worker');
 }
 
-function ensureManagedVenv(basePy, env, gpuDetected) {
+async function ensureManagedVenv(basePy, env, gpuDetected) {
   const venvDir = path.join(AGENT_HOME, 'venv');
   const isWin = process.platform === 'win32';
   const venvPy = isWin
@@ -327,7 +377,7 @@ function ensureManagedVenv(basePy, env, gpuDetected) {
 
   const probe = probePython(venvPy, env, false);
   if (!probe || !probe.has_cf) {
-    ensureAgentInPython(venvPy, env, gpuDetected, false);
+    await ensureAgentInPython(venvPy, env, gpuDetected, false);
   }
   return venvPy;
 }
@@ -422,7 +472,7 @@ async function main() {
       console.error(`[computefabric-agent] Error: Python 3.10+ not usable at ${explicitPython}`);
       return 1;
     }
-    if (!info.has_cf) ensureAgentInPython(info.exe, env, gpuPresent, info.pep668);
+    if (!info.has_cf) await ensureAgentInPython(info.exe, env, gpuPresent, info.pep668);
     env.CF_USE_PYTHON = info.exe;
     return runCommandPassthrough(info.exe, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
   }
@@ -438,7 +488,7 @@ async function main() {
 
       if (info.torch_cuda) {
         console.error(`[computefabric-agent] Detected CUDA-enabled PyTorch environment: ${info.exe}`);
-        if (!info.has_cf) ensureAgentInPython(info.exe, env, true, info.pep668);
+        if (!info.has_cf) await ensureAgentInPython(info.exe, env, true, info.pep668);
         env.CF_USE_PYTHON = info.exe;
         return runCommandPassthrough(info.exe, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
       }
@@ -457,7 +507,7 @@ async function main() {
 
     // 4. On macOS / Windows / ARM64, install into dedicated managed venv
     if (fallbackPy) {
-      const venvPy = ensureManagedVenv(fallbackPy.exe, env, gpuPresent);
+      const venvPy = await ensureManagedVenv(fallbackPy.exe, env, gpuPresent);
       env.CF_USE_PYTHON = venvPy;
       return runCommandPassthrough(venvPy, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
     }

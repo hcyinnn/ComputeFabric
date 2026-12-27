@@ -29,6 +29,7 @@ from workspace_manager import TerminalSession, WorkspaceManager, browse_host_dir
 load_dotenv()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("CF_MAX_UPLOAD_BYTES", str(64 * 1024 * 1024)))
 
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
@@ -90,10 +91,17 @@ _SKIP_TYPES = (
 _SKIP_KEYS = {"input", "builtins", "__builtins__", "cf", "In", "Out", "get_ipython", "exit", "quit", "open"}
 
 
+def _is_safe_var_name(key) -> bool:
+    return (
+        isinstance(key, str)
+        and key.isidentifier()
+        and not key.startswith("_")
+        and key not in _SKIP_KEYS
+    )
+
+
 def _is_cacheable(key: str, val) -> bool:
-    if key.startswith("_"):
-        return False
-    if key in _SKIP_KEYS:
+    if not _is_safe_var_name(key):
         return False
     if isinstance(val, _SKIP_TYPES):
         return False
@@ -190,14 +198,16 @@ def _serialize(val):
         except (TypeError, ValueError):
             pass
 
-    try:
-        raw = cloudpickle.dumps(val)
-        return {
-            "__cf_type__": "cloudpickle",
-            "__cf_data__": base64.b64encode(raw).decode("ascii"),
-        }
-    except Exception:
-        return {"__cf_type__": "repr", "__cf_data__": repr(val)}
+    if os.getenv("CF_ALLOW_UNSAFE_PICKLE", "false").strip().lower() == "true":
+        try:
+            raw = cloudpickle.dumps(val)
+            return {
+                "__cf_type__": "cloudpickle",
+                "__cf_data__": base64.b64encode(raw).decode("ascii"),
+            }
+        except Exception:
+            pass
+    return {"__cf_type__": "repr", "__cf_data__": repr(val)}
 
 
 def _deserialize(val):
@@ -537,11 +547,14 @@ def start_ws_client():
                             exec(compile(imports_code, "<import_sync>", "exec"), kernel_globals)
                     elif msg_type == "var_sync":
                         vars_data = (data.get("payload") or {}).get("vars", {})
-                        for k, v in vars_data.items():
-                            try:
-                                kernel_globals[k] = _deserialize(v)
-                            except Exception:
-                                pass
+                        if isinstance(vars_data, dict):
+                            for k, v in vars_data.items():
+                                if not _is_safe_var_name(k):
+                                    continue
+                                try:
+                                    kernel_globals[k] = _deserialize(v)
+                                except Exception:
+                                    pass
                     elif msg_type == "reset_kernel":
                         if time.time() - _last_local_reset_ts > 2.5:
                             _init_kernel_globals()
@@ -705,13 +718,32 @@ def _has_valid_session_cookie() -> bool:
     return bool(cookie_val) and hmac.compare_digest(cookie_val, CF_SESSION_COOKIE_VALUE)
 
 
+_LOGIN_ATTEMPTS = {}
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_WINDOW_SEC = 60.0
+_LOGIN_MAX_ATTEMPTS = 20
+
+
+def _check_login_rate_limit(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        hist = [ts for ts in _LOGIN_ATTEMPTS.get(client_ip, []) if now - ts < _LOGIN_WINDOW_SEC]
+        if len(hist) >= _LOGIN_MAX_ATTEMPTS:
+            _LOGIN_ATTEMPTS[client_ip] = hist
+            return False
+        hist.append(now)
+        _LOGIN_ATTEMPTS[client_ip] = hist
+        return True
+
+
 def _set_session_cookie(response):
+    force_secure = os.getenv("CF_COOKIE_SECURE", "").strip().lower() == "true"
     response.set_cookie(
         CF_SESSION_COOKIE_NAME,
         CF_SESSION_COOKIE_VALUE,
         httponly=True,
         samesite="Strict",
-        secure=request.is_secure,
+        secure=request.is_secure or force_secure,
         path="/",
     )
     return response
@@ -799,6 +831,12 @@ def login():
         if _has_valid_session_cookie() or _has_valid_header_token():
             return redirect("/")
         return render_template("login.html", error=None)
+
+    client_ip = request.remote_addr or "unknown"
+    if not _check_login_rate_limit(client_ip):
+        if request.is_json:
+            return jsonify({"status": "error", "error": "Too many login attempts. Please wait a minute."}), 429
+        return render_template("login.html", error="Too many login attempts. Please wait a minute."), 429
 
     json_body = request.get_json(silent=True) if request.is_json else None
     submitted = ((json_body or {}).get("token") if json_body is not None else request.form.get("token")) or ""
@@ -894,24 +932,28 @@ def api_cloud_nodes_batch():
 
 @app.route("/api/cloud-nodes/<cloud_id>", methods=["PATCH", "DELETE"])
 def api_modify_cloud_node(cloud_id):
+    safe_id = urllib.parse.quote(cloud_id, safe="")
     if request.method == "PATCH":
-        return _proxy_comm("PATCH", f"/cloud-nodes/{cloud_id}", request.get_json(silent=True) or {}, timeout=20)
-    return _proxy_comm("DELETE", f"/cloud-nodes/{cloud_id}")
+        return _proxy_comm("PATCH", f"/cloud-nodes/{safe_id}", request.get_json(silent=True) or {}, timeout=20)
+    return _proxy_comm("DELETE", f"/cloud-nodes/{safe_id}")
 
 
 @app.route("/api/cloud-nodes/<cloud_id>/run-hook", methods=["POST"])
 def api_run_cloud_node_hook(cloud_id):
-    return _proxy_comm("POST", f"/cloud-nodes/{cloud_id}/run-hook", request.get_json(silent=True) or {}, timeout=20)
+    safe_id = urllib.parse.quote(cloud_id, safe="")
+    return _proxy_comm("POST", f"/cloud-nodes/{safe_id}/run-hook", request.get_json(silent=True) or {}, timeout=20)
 
 
 @app.route("/api/nodes/<node_id>/remove", methods=["POST"])
 def api_remove_node(node_id):
-    return _proxy_comm("POST", f"/nodes/{node_id}/remove", request.get_json(silent=True) or {})
+    safe_id = urllib.parse.quote(node_id, safe="")
+    return _proxy_comm("POST", f"/nodes/{safe_id}/remove", request.get_json(silent=True) or {})
 
 
 @app.route("/api/nodes/<node_id>/reconnect", methods=["POST"])
 def api_reconnect_node(node_id):
-    return _proxy_comm("POST", f"/nodes/{node_id}/reconnect", request.get_json(silent=True) or {}, timeout=20)
+    safe_id = urllib.parse.quote(node_id, safe="")
+    return _proxy_comm("POST", f"/nodes/{safe_id}/reconnect", request.get_json(silent=True) or {}, timeout=20)
 
 
 @app.route("/api/nodes/blocked", methods=["GET"])
@@ -921,7 +963,8 @@ def api_blocked_nodes():
 
 @app.route("/api/nodes/<node_id>/unblock", methods=["POST"])
 def api_unblock_node(node_id):
-    return _proxy_comm("POST", f"/nodes/{node_id}/unblock", {})
+    safe_id = urllib.parse.quote(node_id, safe="")
+    return _proxy_comm("POST", f"/nodes/{safe_id}/unblock", {})
 
 
 @app.route("/api/execute", methods=["POST"])
@@ -960,6 +1003,8 @@ def execute_code(node_id="current"):
             if isinstance(updated_vars, dict):
                 sess = kernel_manager.get_or_create(session_id)
                 for k, v in updated_vars.items():
+                    if not _is_safe_var_name(k):
+                        continue
                     try:
                         sess.user_ns[k] = _deserialize(v)
                     except Exception:
@@ -1020,6 +1065,8 @@ def execute_parallel():
                 updated_vars = res_item.pop("updatedVars", None)
                 if isinstance(updated_vars, dict):
                     for k, v in updated_vars.items():
+                        if not _is_safe_var_name(k):
+                            continue
                         try:
                             kernel_globals[k] = _deserialize(v)
                         except Exception:

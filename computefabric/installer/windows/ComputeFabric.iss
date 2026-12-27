@@ -96,6 +96,9 @@ const
 function SendMessageTimeoutW(hWnd: LongWord; Msg: LongWord; wParam: LongWord; lParam: String; fuFlags: LongWord; uTimeout: LongWord; var lpdwResult: LongWord): LongWord;
   external 'SendMessageTimeoutW@user32.dll stdcall';
 
+function SetEnvironmentVariableW(lpName: String; lpValue: String): LongBool;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 procedure BroadcastEnvironmentChange();
 var
   Res: LongWord;
@@ -116,13 +119,18 @@ begin
     Exec(PythonW, '-m computefabric_app stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
   end;
-  // Also stop any lingering node.exe / python.exe running directly out of {app}\runtime
+  // Also stop any lingering node.exe / python.exe running directly out of {app}\runtime.
+  // Pass the install root via environment variable to avoid shell/PowerShell string interpolation.
+  SetEnvironmentVariableW('CF_INSTALL_ROOT', AddBackslash(InstallDir) + 'runtime\');
   Exec('powershell.exe',
-    '-NoLogo -NoProfile -ExecutionPolicy Bypass -Command "' +
-    '$root = ''' + InstallDir + '\runtime\''; ' +
+    '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$root = $env:CF_INSTALL_ROOT; ' +
+    'if ($root) { ' +
     'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
-    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } ' +
+    '}"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  SetEnvironmentVariableW('CF_INSTALL_ROOT', '');
   Sleep(300);
 end;
 

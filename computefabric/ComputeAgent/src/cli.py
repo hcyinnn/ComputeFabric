@@ -347,23 +347,31 @@ def _cmd_systemd(args):
         head_url = args.head_url or "auto"
         port_flag = f"--head-url {shlex.quote(head_url)}"
 
+    def _systemd_escape_env(val: str) -> str:
+        return (
+            str(val or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+        )
+
     extra_env = (
         '\nEnvironment="PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
     )
     if use_py:
-        extra_env += f'\nEnvironment="CF_USE_PYTHON={use_py}"'
+        extra_env += f'\nEnvironment="CF_USE_PYTHON={_systemd_escape_env(use_py)}"'
     if os.path.isdir("/usr/local/nvidia/lib64"):
         extra_env += '\nEnvironment="LD_LIBRARY_PATH=/usr/local/nvidia/lib64"'
     if getattr(args, "on_start", ""):
-        clean_hook = args.on_start.replace("\n", " ").replace("\r", " ")
-        extra_env += f'\nEnvironment="CF_ON_START_HOOK={clean_hook}"'
+        extra_env += f'\nEnvironment="CF_ON_START_HOOK={_systemd_escape_env(args.on_start)}"'
     if getattr(args, "on_disconnect", ""):
-        clean_hook = args.on_disconnect.replace("\n", " ").replace("\r", " ")
-        extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={clean_hook}"'
+        extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={_systemd_escape_env(args.on_disconnect)}"'
 
     gpu_flag = " --gpu-per-task" if getattr(args, "gpu_per_task", False) else ""
     env_file_path = "/etc/computefabric/worker.env"
     work_dir = "/var/lib/computefabric-agent" if args.install else os.getcwd()
+    clean_tok = str(tok or "").replace("\r", "").replace("\n", "").strip()
     unit = f"""[Unit]
 Description=ComputeFabric Nonstop Self-Healing Worker
 After=network-online.target
@@ -386,10 +394,14 @@ WantedBy=multi-user.target
     if args.install:
         os.makedirs(work_dir, exist_ok=True)
         os.makedirs(os.path.dirname(env_file_path), exist_ok=True)
-        with open(env_file_path, "w", encoding="utf-8") as ef:
-            ef.write(f"CF_CLUSTER_TOKEN={tok}\n")
         if os.name != "nt":
+            fd = os.open(env_file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as ef:
+                ef.write(f"CF_CLUSTER_TOKEN={clean_tok}\n")
             os.chmod(env_file_path, 0o600)
+        else:
+            with open(env_file_path, "w", encoding="utf-8") as ef:
+                ef.write(f"CF_CLUSTER_TOKEN={clean_tok}\n")
         target = "/etc/systemd/system/computefabric-worker.service"
         with open(target, "w", encoding="utf-8") as f:
             f.write(unit)

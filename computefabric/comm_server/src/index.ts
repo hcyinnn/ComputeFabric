@@ -475,14 +475,47 @@ function dispatchTaskToNode(
   });
 }
 
+function isLoopbackIp(ip: string): boolean {
+  const norm = String(ip || '').trim().toLowerCase();
+  return norm === '127.0.0.1' || norm === '::1' || norm === '::ffff:127.0.0.1' || norm === 'localhost';
+}
+
+const UNSAFE_VAR_KEYS = new Set([
+  'input',
+  'builtins',
+  '__builtins__',
+  'cf',
+  'In',
+  'Out',
+  'get_ipython',
+  'exit',
+  'quit',
+  'open',
+]);
+const SAFE_PY_IDENT_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+function sanitizeSyncedVars(vars: Record<string, any>): Record<string, any> {
+  const allowPickle = process.env.CF_ALLOW_UNSAFE_PICKLE === 'true';
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(vars || {})) {
+    if (!SAFE_PY_IDENT_RE.test(k) || UNSAFE_VAR_KEYS.has(k)) continue;
+    if (!allowPickle && v && typeof v === 'object' && v.__cf_type__ === 'cloudpickle') {
+      continue;
+    }
+    clean[k] = v;
+  }
+  return clean;
+}
+
 function syncVarsToStoreAndNodes(
   vars: Record<string, any>,
   originNodeId?: string
 ): number {
-  if (!vars || Object.keys(vars).length === 0) return 0;
+  const safeVars = sanitizeSyncedVars(vars);
+  if (Object.keys(safeVars).length === 0) return 0;
 
   const fields: Record<string, string> = {};
-  for (const [k, v] of Object.entries(vars)) {
+  for (const [k, v] of Object.entries(safeVars)) {
     fields[k] = typeof v === 'string' ? v : JSON.stringify(v);
   }
   store.setVarsBatch(fields);
@@ -490,7 +523,7 @@ function syncVarsToStoreAndNodes(
   const syncMsg = JSON.stringify({
     type: 'var_sync',
     taskId: 'var-sync-' + Date.now(),
-    payload: { vars },
+    payload: { vars: safeVars },
   });
 
   let broadcastCount = 0;
@@ -2049,8 +2082,26 @@ function attachSocketHandlers(
           ws.close(4001, 'Unauthorized');
           return;
         }
-        const role: 'worker' | 'notebook' =
-          data.role === 'notebook' || data.nodeId === 'notebook-engine' ? 'notebook' : 'worker';
+        const requestedNotebook = data.role === 'notebook' || data.nodeId === 'notebook-engine';
+        if (requestedNotebook) {
+          const allowRemoteNotebook = process.env.CF_ALLOW_REMOTE_NOTEBOOK === 'true';
+          const isLocalTrustedNotebook =
+            origin !== 'cloud' &&
+            Boolean(CLUSTER_TOKEN && safeTokenEquals(data.token, CLUSTER_TOKEN)) &&
+            (isLoopbackIp(remoteIp) || allowRemoteNotebook);
+          if (!isLocalTrustedNotebook) {
+            ws.send(
+              JSON.stringify({
+                type: 'auth_error',
+                code: 'forbidden_role',
+                message: 'Notebook control-plane role is restricted to the local Head process',
+              })
+            );
+            ws.close(4003, 'Forbidden role');
+            return;
+          }
+        }
+        const role: 'worker' | 'notebook' = requestedNotebook ? 'notebook' : 'worker';
         socketRole = role;
         if (authTimer) clearTimeout(authTimer);
       } else if (data.type === 'register_browser') {
@@ -2231,19 +2282,24 @@ function attachSocketHandlers(
           node.activeTasks.delete(data.taskId);
         }
 
-        // Sync back variables mutated/created on the worker if provided
-        if (data.updatedVars && typeof data.updatedVars === 'object' && Object.keys(data.updatedVars).length > 0) {
-          try {
-            syncVarsToStoreAndNodes(data.updatedVars, senderNodeId);
-          } catch (err) {
-            console.error('Failed to sync worker vars:', err);
-          }
-        }
-
         const pending = pendingTasks.get(data.taskId);
         if (pending && pending.nodeId === senderNodeId) {
           clearTimeout(pending.timer);
           pendingTasks.delete(data.taskId);
+
+          // Only accept updatedVars from a worker completing an authorized pending task
+          const safeUpdatedVars =
+            data.updatedVars && typeof data.updatedVars === 'object'
+              ? sanitizeSyncedVars(data.updatedVars)
+              : null;
+          if (safeUpdatedVars && Object.keys(safeUpdatedVars).length > 0) {
+            try {
+              syncVarsToStoreAndNodes(safeUpdatedVars, senderNodeId);
+            } catch (err) {
+              console.error('Failed to sync worker vars:', err);
+            }
+          }
+
           pending.resolve({
             output: data.output || '',
             error: data.error || null,
@@ -2251,7 +2307,7 @@ function attachSocketHandlers(
             result_json: data.result_json !== undefined ? data.result_json : null,
             result_b64: data.result_b64 || null,
             result_sig: data.result_sig || null,
-            updatedVars: data.updatedVars || null,
+            updatedVars: safeUpdatedVars && Object.keys(safeUpdatedVars).length > 0 ? safeUpdatedVars : null,
           });
         }
       }
@@ -2283,10 +2339,22 @@ function attachSocketHandlers(
           }
         };
 
+        const callerNode = nodes[senderNodeId];
+        const isCloudCaller = origin === 'cloud' || callerNode?.origin === 'cloud';
+        const allowCloudRpc = process.env.CF_ALLOW_CLOUD_RPC === 'true';
+
         (async () => {
           try {
             if (action === 'cluster_info') {
               reply({ status: 'success', agents: buildAvailableWorkersSnapshot() });
+            } else if (isCloudCaller && !allowCloudRpc) {
+              reply(
+                {
+                  error:
+                    `Privileged cf_rpc action '${action}' is disabled for isolated cloud workers (set CF_ALLOW_CLOUD_RPC=true on Head to opt in).`,
+                },
+                403
+              );
             } else if (action === 'execute') {
               const out = await executeSingleRequest(rpcPayload);
               reply(out.body, out.statusCode);
@@ -2609,7 +2677,6 @@ app.post('/patch/apply', authMiddleware, async (req: Request, res: Response) => 
     const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : undefined;
     const canary = body.canary !== false;
     const dryRun = Boolean(body.dryRun);
-    const headBaseUrl = typeof body.headBaseUrl === 'string' ? body.headBaseUrl.trim().replace(/\/$/, '') : '';
     const baseline = store.getActivePatchBaseline();
     const packages = Array.isArray(body.packages) && body.packages.length > 0
       ? body.packages.map((p: any) => String(p || '').trim()).filter(Boolean)
@@ -2670,17 +2737,9 @@ app.post('/patch/apply', authMiddleware, async (req: Request, res: Response) => 
       if (mode === 'agent_update' && bundle) {
         opPayload.expectedSha256 = bundle.sha256;
         opPayload.bundlePath = '/_cf/agent-bundle.tar.gz';
-        if (worker.origin === 'cloud') {
-          // Inline bundle for cloud workers; never leak the Head's master CLUSTER_TOKEN to isolated cloud nodes
-          opPayload.bundleBase64 = bundle.buffer.toString('base64');
-        } else {
-          if (headBaseUrl) {
-            opPayload.bundleUrl = `${headBaseUrl}/_cf/agent-bundle.tar.gz`;
-          }
-          if (CLUSTER_TOKEN) {
-            opPayload.token = CLUSTER_TOKEN;
-          }
-        }
+        // Always inline the bundle over the authenticated WS channel rather than
+        // shipping the Head's master CLUSTER_TOKEN or trusting caller-supplied URLs.
+        opPayload.bundleBase64 = bundle.buffer.toString('base64');
       }
 
       const prevWs = worker.ws;

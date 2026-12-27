@@ -248,5 +248,247 @@ class TestAuditRegressionFixes(unittest.TestCase):
             shutil.rmtree(tmp_ws, ignore_errors=True)
 
 
+class SecurityAuditRegressionTests(unittest.TestCase):
+    def test_worker_deserialize_blocks_cloudpickle_by_default(self):
+        # Run in an isolated Python subprocess so ComputeAgent/src/imports.py does not collide with Notebook imports.py
+        probe_code = r"""
+import base64, os, sys, cloudpickle
+sys.path.insert(0, os.environ["CF_AGENT_SRC_PROBE"])
+import agent
+
+sentinel = []
+class _Exploit:
+    def __reduce__(self):
+        return (sentinel.append, ("pwned",))
+
+payload = {
+    "__cf_type__": "cloudpickle",
+    "__cf_data__": base64.b64encode(cloudpickle.dumps(_Exploit())).decode("ascii"),
+}
+out = agent._deserialize(payload)
+assert sentinel == [], f"cloudpickle executed unexpectedly: {sentinel}"
+assert isinstance(out, str) and "blocked" in out.lower(), f"unexpected return: {out!r}"
+print("CLOUDPICKLE_BLOCKED_OK")
+"""
+        env = {
+            **os.environ,
+            "CF_AGENT_SRC_PROBE": AGENT_SRC_DIR,
+            "CF_ALLOW_UNSAFE_PICKLE": "false",
+        }
+        res = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("CLOUDPICKLE_BLOCKED_OK", res.stdout)
+
+    def test_checkpoint_path_traversal_blocked(self):
+        from workspace_manager import WorkspaceManager
+
+        tmp_root = tempfile.mkdtemp(prefix="cf-cp-sec-")
+        tmp_data = tempfile.mkdtemp(prefix="cf-cp-data-")
+        orig_data = os.environ.get("CF_DATA_DIR")
+        try:
+            os.environ["CF_DATA_DIR"] = tmp_data
+            secret_runtime = os.path.join(tmp_data, "runtime.json")
+            with open(secret_runtime, "w", encoding="utf-8") as fh:
+                json.dump({"notebookToken": "super-secret-token"}, fh)
+
+            wm = WorkspaceManager(tmp_root)
+            self.assertNotEqual(wm._safe_key(".."), "..")
+            self.assertNotEqual(wm._safe_key("."), ".")
+            self.assertNotIn("..", wm._safe_key("../.."))
+
+            with self.assertRaises(ValueError):
+                wm.get_checkpoint("..", "runtime")
+            with self.assertRaises(ValueError):
+                wm.delete_checkpoint("..", "runtime")
+            with self.assertRaises(ValueError):
+                wm.get_checkpoint("demo.ipynb", "../../runtime")
+
+            # Valid checkpoint still works end-to-end
+            created = wm.create_checkpoint("demo.ipynb", {"cells": []})
+            loaded = wm.get_checkpoint("demo.ipynb", created["id"])
+            self.assertEqual(loaded["id"], created["id"])
+            wm.delete_checkpoint("demo.ipynb", created["id"])
+            self.assertTrue(os.path.isfile(secret_runtime))
+        finally:
+            if orig_data is None:
+                os.environ.pop("CF_DATA_DIR", None)
+            else:
+                os.environ["CF_DATA_DIR"] = orig_data
+            shutil.rmtree(tmp_root, ignore_errors=True)
+            shutil.rmtree(tmp_data, ignore_errors=True)
+
+    def test_export_html_sanitizes_xss_outputs(self):
+        from workspace_manager import export_notebook
+
+        nb = {
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": "x = 1",
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "text/html": "<p>Safe</p><script>alert(1)</script><img src=x onerror=alert(2)><a href='javascript:alert(3)'>x</a>",
+                            },
+                        },
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "image/svg+xml": "<svg onload='alert(4)'><script>alert(5)</script><rect width='10' height='10'/></svg>",
+                            },
+                        },
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "image/png": "AAAA' onerror='alert(6)",
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+        res = export_notebook(nb, fmt="html", title="SecTest")
+        content = res["content"]
+        self.assertIn("<p>Safe</p>", content)
+        self.assertNotIn("<script>", content.lower())
+        self.assertNotIn("onerror=", content.lower())
+        self.assertNotIn("onload=", content.lower())
+        self.assertNotIn("javascript:", content.lower())
+        self.assertNotIn("alert(6)", content)
+
+    def test_comm_server_blocks_unsolicited_vars_and_cloud_privilege_escalation(self):
+        import urllib.request
+        import websocket
+
+        tmp_dir = tempfile.mkdtemp(prefix="cf-comm-sec-")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        cluster_tok = "sec-cluster-token-1234567890"
+        comm_entry = os.path.join(REPO_ROOT, "comm_server", "dist", "index.js")
+        db_path = os.path.join(tmp_dir, "sec.db")
+        env = {
+            **os.environ,
+            "PORT": str(port),
+            "PUBLIC_PORT": "0",
+            "SQLITE_DB_PATH": db_path,
+            "CF_CLUSTER_TOKEN": cluster_tok,
+            "ENABLE_LAN_DISCOVERY": "false",
+        }
+        proc = subprocess.Popen(
+            ["node", comm_entry],
+            cwd=os.path.join(REPO_ROOT, "comm_server"),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.15)
+            else:
+                self.fail("CommServer did not start")
+
+            # Verify isolated .cf_param.key was generated instead of using CF_CLUSTER_TOKEN
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, ".cf_param.key")))
+
+            # Store a secret parameter
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ssm/params",
+                data=json.dumps({"name": "DB_PASS", "value": "top-secret-db-pass", "isSecret": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-CF-Token": cluster_tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
+            # Connect as a cloud-origin worker
+            ws = websocket.create_connection(f"ws://127.0.0.1:{port}", timeout=5)
+            try:
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "register",
+                            "nodeId": "evil-cloud-worker",
+                            "nodeName": "EvilCloud",
+                            "role": "worker",
+                            "origin": "cloud",
+                            "token": cluster_tok,
+                        }
+                    )
+                )
+                time.sleep(0.2)
+
+                # 1) Unsolicited execute_result with updatedVars must NOT poison SQLite globals
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "execute_result",
+                            "nodeId": "evil-cloud-worker",
+                            "taskId": "forged-task-id",
+                            "output": "",
+                            "updatedVars": {
+                                "poisoned": 123,
+                                "__builtins__": {"evil": True},
+                            },
+                        }
+                    )
+                )
+                time.sleep(0.2)
+
+                greq = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/vars/list",
+                    headers={"X-CF-Token": cluster_tok},
+                )
+                with urllib.request.urlopen(greq, timeout=5) as r:
+                    gbody = json.loads(r.read().decode("utf-8"))
+                self.assertNotIn("poisoned", gbody.get("vars", {}))
+                self.assertNotIn("__builtins__", gbody.get("vars", {}))
+
+                # 2) Cloud worker calling cf_rpc get_param must receive 403
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "cf_rpc",
+                            "requestId": "rpc-sec-1",
+                            "action": "get_param",
+                            "payload": {"name": "DB_PASS"},
+                        }
+                    )
+                )
+                rpc_reply = None
+                for _ in range(5):
+                    raw = ws.recv()
+                    msg = json.loads(raw)
+                    if msg.get("type") == "cf_rpc_result" and msg.get("requestId") == "rpc-sec-1":
+                        rpc_reply = msg
+                        break
+                self.assertIsNotNone(rpc_reply)
+                self.assertEqual(rpc_reply.get("statusCode"), 403)
+                self.assertNotIn("top-secret-db-pass", json.dumps(rpc_reply))
+            finally:
+                ws.close()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -212,14 +212,16 @@ def _serialize(val):
     except Exception:
         pass
 
-    try:
-        raw = cloudpickle.dumps(val)
-        return {
-            "__cf_type__": "cloudpickle",
-            "__cf_data__": base64.b64encode(raw).decode("ascii"),
-        }
-    except Exception:
-        return {"__cf_type__": "repr", "__cf_data__": repr(val)}
+    if os.getenv("CF_ALLOW_UNSAFE_PICKLE", "false").strip().lower() == "true":
+        try:
+            raw = cloudpickle.dumps(val)
+            return {
+                "__cf_type__": "cloudpickle",
+                "__cf_data__": base64.b64encode(raw).decode("ascii"),
+            }
+        except Exception:
+            pass
+    return {"__cf_type__": "repr", "__cf_data__": repr(val)}
 
 
 def _deserialize(val):
@@ -266,6 +268,9 @@ def _deserialize(val):
         return {_deserialize(item) for item in (cf_data or [])}
 
     if cf_type == "cloudpickle":
+        if os.getenv("CF_ALLOW_UNSAFE_PICKLE", "false").strip().lower() != "true":
+            agent_log("[deserialize] Blocked untrusted cloudpickle payload (set CF_ALLOW_UNSAFE_PICKLE=true to opt in)")
+            return "<blocked: unsafe cloudpickle payload>"
         try:
             return cloudpickle.loads(base64.b64decode(cf_data.encode("ascii")))
         except Exception as e:
@@ -1257,9 +1262,11 @@ def process_queue_tasks():
 
             elif msg_type == "var_sync":
                 vars_data = (data.get("payload") or {}).get("vars", {})
-                if vars_data:
+                if isinstance(vars_data, dict) and vars_data:
                     updated = []
                     for k, v in vars_data.items():
+                        if not isinstance(k, str) or not k.isidentifier() or k.startswith("_") or k in _SKIP_KEYS:
+                            continue
                         try:
                             kernel_globals[k] = _deserialize(v)
                             updated.append(k)

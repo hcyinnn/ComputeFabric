@@ -55,15 +55,24 @@ jobs:
       - name: Resolve version and target tag
         id: meta
         shell: pwsh
+        env:
+          CF_REF_TYPE: ${{ github.ref_type }}
+          CF_REF_NAME: ${{ github.ref_name }}
+          CF_INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = ""
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
-          } elseif ("${{ inputs.release_tag }}" -ne "") {
-            $tag = "${{ inputs.release_tag }}".Trim()
+          if ($env:CF_REF_TYPE -eq "tag") {
+            $tag = ($env:CF_REF_NAME + "").Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:CF_INPUT_RELEASE_TAG)) {
+            $tag = $env:CF_INPUT_RELEASE_TAG.Trim()
           }
 
-          if ($tag -match '^v?(\d+\.\d+\.\d+.*)$') {
+          if ($tag -ne "" -and $tag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            throw "Invalid release tag format: $tag"
+          }
+
+          if ($tag -match '^v?([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$') {
             $version = $Matches[1]
           } else {
             $pyproject = Get-Content "computefabric/pyproject.toml" -Raw
@@ -73,6 +82,9 @@ jobs:
               $version = "0.2.0"
             }
           }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            throw "Invalid version format: $version"
+          }
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -80,11 +92,15 @@ jobs:
 
       - name: Build self-contained Windows Setup (.exe)
         shell: pwsh
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
+          CF_INCLUDE_ML: ${{ inputs.include_ml }}
         run: |
+          $ErrorActionPreference = "Stop"
           $buildParams = @{
-            Version = "${{ steps.meta.outputs.version }}"
+            Version = $env:CF_VERSION
           }
-          if ("${{ inputs.include_ml }}" -eq "true") {
+          if ($env:CF_INCLUDE_ML -eq "true") {
             $buildParams["IncludeML"] = $true
           }
           & .\computefabric\installer\windows\build_windows_installer.ps1 @buildParams
@@ -146,10 +162,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_TAG: ${{ steps.meta.outputs.tag }}
+          CF_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $version = "${{ steps.meta.outputs.version }}"
+          $tag = $env:CF_TAG
+          $version = $env:CF_VERSION
           $files = @(
             "computefabric/dist/ComputeFabric-Setup-win-x64.exe",
             "computefabric/dist/ComputeFabric-Setup-$version-win-x64.exe",
@@ -188,19 +206,33 @@ jobs:
 
       - name: Resolve version and target tag
         id: meta
+        env:
+          CF_REF_TYPE: ${{ github.ref_type }}
+          CF_REF_NAME: ${{ github.ref_name }}
+          CF_INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           TAG=""
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ github.ref_name }}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            TAG="${{ inputs.release_tag }}"
+          if [[ "$CF_REF_TYPE" == "tag" ]]; then
+            TAG="$CF_REF_NAME"
+          elif [[ -n "$CF_INPUT_RELEASE_TAG" ]]; then
+            TAG="$CF_INPUT_RELEASE_TAG"
+          fi
+          TAG="$(printf '%s' "$TAG" | xargs)"
+
+          if [[ -n "$TAG" ]] && [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
           fi
 
-          if [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+          if [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$ ]]; then
             VERSION="${BASH_REMATCH[1]}"
           else
             VERSION="$(grep -E '^version\s*=' computefabric/pyproject.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
             VERSION="${VERSION:-0.2.0}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid version format: $VERSION" >&2
+            exit 1
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -208,9 +240,11 @@ jobs:
           echo "Resolved version=$VERSION, tag=$TAG"
 
       - name: Build Linux .run, .deb, and Python .whl cloud agent packages
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           chmod +x computefabric/installer/cloud/build_cloud_packages.sh
-          ./computefabric/installer/cloud/build_cloud_packages.sh --version "${{ steps.meta.outputs.version }}"
+          ./computefabric/installer/cloud/build_cloud_packages.sh --version "$CF_VERSION"
 
       - name: End-to-end test .deb package install, doctor, and uninstall
         run: |
@@ -221,15 +255,19 @@ jobs:
           sudo dpkg -r computefabric-agent
 
       - name: End-to-end test Python wheel (.whl) in clean virtual environment
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python -m venv /tmp/cf-whl-test
-          /tmp/cf-whl-test/bin/pip install --quiet "computefabric/dist/cloud/computefabric_cloud-${{ steps.meta.outputs.version }}-py3-none-any.whl"
+          /tmp/cf-whl-test/bin/pip install --quiet "computefabric/dist/cloud/computefabric_cloud-${CF_VERSION}-py3-none-any.whl"
           /tmp/cf-whl-test/bin/cf-cloud-worker doctor
           rm -rf /tmp/cf-whl-test
 
       - name: Build and end-to-end test computefabric-agent npm package
+        env:
+          CF_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
+          VERSION="$CF_VERSION"
           PKG_DIR="computefabric/packages/computefabric-agent"
           node --check "$PKG_DIR/bin/computefabric-agent.js"
           (
@@ -273,9 +311,11 @@ jobs:
         if: steps.meta.outputs.tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_TAG: ${{ steps.meta.outputs.tag }}
+          CF_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="$CF_TAG"
+          VERSION="$CF_VERSION"
           FILES=(
             "computefabric/dist/cloud/computefabric-agent-linux-x86_64.run"
             "computefabric/dist/cloud/computefabric-agent-${VERSION}-linux-x86_64.run"

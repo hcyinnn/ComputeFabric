@@ -218,12 +218,20 @@ def handle_patch_apply(payload: dict, trigger_update_exit_cb=None) -> dict:
                 "error": "expectedSha256 (64-char hex SHA-256) is required for agent_update.",
             }
 
+        max_bundle_bytes = 16 * 1024 * 1024
+        max_uncompressed_bytes = 32 * 1024 * 1024
+        max_tar_members = 128
+
         if bundle_b64:
+            if len(bundle_b64) > (max_bundle_bytes * 4 // 3) + 16:
+                return {"ok": False, "mode": mode, "error": "bundleBase64 exceeds maximum allowed size (16 MiB)."}
             try:
                 import base64
                 raw_bytes = base64.b64decode(bundle_b64)
             except Exception as e:
                 return {"ok": False, "mode": mode, "error": f"Failed to decode bundleBase64: {e}"}
+            if len(raw_bytes) > max_bundle_bytes:
+                return {"ok": False, "mode": mode, "error": "Decoded bundle exceeds maximum allowed size (16 MiB)."}
         else:
             parsed_url = urllib.parse.urlparse(bundle_url)
             if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
@@ -257,7 +265,9 @@ def handle_patch_apply(payload: dict, trigger_update_exit_cb=None) -> dict:
                 req = urllib.request.Request(bundle_url, headers=headers, method="GET")
                 opener = urllib.request.build_opener(_NoCrossOriginRedirect())
                 with opener.open(req, timeout=30) as resp:
-                    raw_bytes = resp.read()
+                    raw_bytes = resp.read(max_bundle_bytes + 1)
+                    if len(raw_bytes) > max_bundle_bytes:
+                        return {"ok": False, "mode": mode, "error": "Downloaded bundle exceeds maximum allowed size (16 MiB)."}
             except Exception as e:
                 return {"ok": False, "mode": mode, "error": f"Failed to download agent bundle: {e}"}
 
@@ -272,20 +282,30 @@ def handle_patch_apply(payload: dict, trigger_update_exit_cb=None) -> dict:
         target_dir = os.path.realpath(_src_dir())
         dry_run = bool(payload.get("dryRun", False))
         staged_files = []
+        total_uncompressed = 0
         try:
             with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
-                for member in tf.getmembers():
+                members = tf.getmembers()
+                if len(members) > max_tar_members:
+                    return {"ok": False, "mode": mode, "error": f"Agent bundle exceeds maximum member count ({max_tar_members})."}
+                for member in members:
                     if member.issym() or member.islnk() or not member.isreg():
                         continue
                     rel_name = member.name.replace("\\", "/").lstrip("/")
                     if ".." in rel_name.split("/") or not rel_name.endswith(".py"):
                         continue
                     dest = os.path.realpath(os.path.join(target_dir, rel_name))
-                    if dest != target_dir and not dest.startswith(target_dir + os.sep):
+                    if not dest.startswith(target_dir + os.sep):
                         continue
+                    if member.size < 0 or total_uncompressed + member.size > max_uncompressed_bytes:
+                        return {"ok": False, "mode": mode, "error": "Agent bundle exceeds maximum uncompressed size (32 MiB)."}
                     extracted = tf.extractfile(member)
                     if extracted is not None:
-                        staged_files.append((rel_name, dest, extracted.read()))
+                        content = extracted.read(max_uncompressed_bytes - total_uncompressed + 1)
+                        total_uncompressed += len(content)
+                        if total_uncompressed > max_uncompressed_bytes:
+                            return {"ok": False, "mode": mode, "error": "Agent bundle exceeds maximum uncompressed size (32 MiB)."}
+                        staged_files.append((rel_name, dest, content))
         except Exception as e:
             return {"ok": False, "mode": mode, "error": f"Failed to read agent bundle: {e}"}
 

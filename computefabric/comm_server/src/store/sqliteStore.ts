@@ -4,7 +4,7 @@ import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 
 function deriveSecretKey(dbPath?: string): Buffer {
-  const envSeed = (process.env.CF_PARAM_KEY || process.env.CF_CLUSTER_TOKEN || '').trim();
+  const envSeed = (process.env.CF_PARAM_KEY || '').trim();
   if (envSeed) {
     return crypto.createHash('sha256').update(`cf-param-aes:${envSeed}`).digest();
   }
@@ -36,6 +36,12 @@ function deriveSecretKey(dbPath?: string): Buffer {
   return crypto.createHash('sha256').update(`cf-param-aes:${ephemeral}`).digest();
 }
 
+function deriveLegacyClusterSecretKey(): Buffer | null {
+  const legacySeed = (process.env.CF_CLUSTER_TOKEN || '').trim();
+  if (!legacySeed) return null;
+  return crypto.createHash('sha256').update(`cf-param-aes:${legacySeed}`).digest();
+}
+
 function encryptSecret(plain: string, key: Buffer): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -44,14 +50,13 @@ function encryptSecret(plain: string, key: Buffer): string {
   return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
 }
 
-function decryptSecret(stored: string, key: Buffer): string {
-  if (!stored || !stored.startsWith('enc:v1:')) return stored;
+function decryptSecretWithKey(stored: string, key: Buffer): string | null {
   try {
     const parts = stored.split(':');
     const ivB64 = parts[2] || '';
     const tagB64 = parts[3] || '';
     const dataB64 = parts[4] || '';
-    if (!ivB64 || !tagB64) return '';
+    if (!ivB64 || !tagB64) return null;
     const iv = Buffer.from(ivB64, 'base64');
     const tag = Buffer.from(tagB64, 'base64');
     const data = Buffer.from(dataB64, 'base64');
@@ -59,8 +64,19 @@ function decryptSecret(stored: string, key: Buffer): string {
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
   } catch {
-    return '';
+    return null;
   }
+}
+
+function decryptSecret(stored: string, key: Buffer, legacyKey?: Buffer | null): string {
+  if (!stored || !stored.startsWith('enc:v1:')) return stored;
+  const primary = decryptSecretWithKey(stored, key);
+  if (primary !== null) return primary;
+  if (legacyKey && !legacyKey.equals(key)) {
+    const fallback = decryptSecretWithKey(stored, legacyKey);
+    if (fallback !== null) return fallback;
+  }
+  return '';
 }
 
 export interface CloudNodeHooks {
@@ -90,23 +106,27 @@ export interface CloudNodeRecord {
 export class SqliteStateStore {
   private db: DatabaseSync;
   private secretKey: Buffer;
+  private legacySecretKey: Buffer | null;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     this.secretKey = deriveSecretKey(dbPath);
+    this.legacySecretKey = deriveLegacyClusterSecretKey();
     this.db = new DatabaseSync(dbPath);
-    if (dbPath !== ':memory:') {
-      try {
-        fs.chmodSync(dbPath, 0o600);
-      } catch {
-        // ignore on filesystems without POSIX mode bits
-      }
-    }
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.initSchema();
+    if (dbPath !== ':memory:') {
+      for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try {
+          if (fs.existsSync(f)) fs.chmodSync(f, 0o600);
+        } catch {
+          // ignore on filesystems without POSIX mode bits
+        }
+      }
+    }
   }
 
   private initSchema() {
@@ -436,7 +456,7 @@ export class SqliteStateStore {
       id: r.id,
       label: r.label,
       wsUrl: r.ws_url,
-      token: r.token ? decryptSecret(r.token, this.secretKey) : '',
+      token: r.token ? decryptSecret(r.token, this.secretKey, this.legacySecretKey) : '',
       nodeId: r.node_id || null,
       status: r.status,
       lastError: r.last_error || null,
@@ -586,7 +606,9 @@ export class SqliteStateStore {
       const isSecret = Boolean(r.is_secret);
       let val = r.value_stored;
       if (isSecret) {
-        val = includeSecretValues ? decryptSecret(r.value_stored, this.secretKey) : '••••••••';
+        val = includeSecretValues
+          ? decryptSecret(r.value_stored, this.secretKey, this.legacySecretKey)
+          : '••••••••';
       }
       return {
         name: r.name,
@@ -607,7 +629,9 @@ export class SqliteStateStore {
     const isSecret = Boolean(row.is_secret);
     return {
       name: row.name,
-      value: isSecret ? decryptSecret(row.value_stored, this.secretKey) : row.value_stored,
+      value: isSecret
+        ? decryptSecret(row.value_stored, this.secretKey, this.legacySecretKey)
+        : row.value_stored,
       isSecret,
       scope: row.scope || 'global',
     };

@@ -408,10 +408,9 @@ else
   fi
 
   echo "==> Installing ComputeFabric Cloud Agent v${BUNDLE_VERSION} to $INSTALL_DIR..."
-  mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_LINK_DIR"
-  STAGE_TMP="${INSTALL_DIR}.new.$$"
-  rm -rf "$STAGE_TMP"
-  mkdir -p "$STAGE_TMP"
+  INSTALL_PARENT="$(dirname "$INSTALL_DIR")"
+  mkdir -p "$INSTALL_PARENT" "$BIN_LINK_DIR"
+  STAGE_TMP="$(mktemp -d "${INSTALL_PARENT}/.computefabric-stage.XXXXXX")"
   if ! tail -n +"$ARCHIVE_LINE" "$0" | tar -xz -C "$STAGE_TMP"; then
     rm -rf "$STAGE_TMP"
     echo "Error: Archive extraction failed; existing installation was untouched." >&2
@@ -419,8 +418,8 @@ else
   fi
 
   if [[ -d "$INSTALL_DIR" ]]; then
-    OLD_TMP="${INSTALL_DIR}.old.$$"
-    rm -rf "$OLD_TMP"
+    OLD_TMP="$(mktemp -d "${INSTALL_PARENT}/.computefabric-old.XXXXXX")"
+    rmdir "$OLD_TMP"
     mv "$INSTALL_DIR" "$OLD_TMP"
     mv "$STAGE_TMP" "$INSTALL_DIR"
     rm -rf "$OLD_TMP"
@@ -479,12 +478,14 @@ if [[ "$GPU_PER_TASK" -eq 0 ]] && [[ "$NO_GPU_AUTO" -eq 0 ]]; then
   fi
 fi
 
+# Export token via environment instead of passing --token on process argv (hidden from ps aux)
+export CF_CLUSTER_TOKEN="$TOKEN"
+
 COMMON_ARGS=(
   --mode "$MODE"
   --listen-host "$LISTEN_HOST"
   --listen-port "$LISTEN_PORT"
   --port "$HEALTH_PORT"
-  --token "$TOKEN"
 )
 if [[ -n "$NODE_NAME" ]]; then
   COMMON_ARGS+=(--name "$NODE_NAME")

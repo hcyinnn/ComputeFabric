@@ -392,13 +392,33 @@ class WorkspaceManager:
     # ── Checkpoints ──────────────────────────────────────────────────────────
 
     def _safe_key(self, notebook_key: str) -> str:
-        safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", (notebook_key or "Untitled.ipynb").strip())
-        return safe[:120] or "Untitled.ipynb"
+        raw = (notebook_key or "Untitled.ipynb").strip()
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).lstrip(".")
+        if not safe or safe in (".", "..") or ".." in safe:
+            safe = "Untitled.ipynb"
+        return safe[:120]
+
+    def _safe_checkpoint_dir(self, notebook_key: str) -> str:
+        safe_key = self._safe_key(notebook_key)
+        base_real = os.path.realpath(self.checkpoints_dir)
+        cp_dir = os.path.realpath(os.path.join(base_real, safe_key))
+        if not cp_dir.startswith(base_real + os.sep):
+            raise ValueError("Invalid checkpoint notebook key")
+        return cp_dir
+
+    def _safe_checkpoint_file(self, notebook_key: str, cp_id: str) -> str:
+        cp_dir = self._safe_checkpoint_dir(notebook_key)
+        clean_id = (cp_id or "").strip()
+        if not re.fullmatch(r"cp-[0-9]+-[0-9a-fA-F]+", clean_id):
+            raise ValueError("Invalid checkpoint id")
+        cp_file = os.path.realpath(os.path.join(cp_dir, f"{clean_id}.json"))
+        if not cp_file.startswith(cp_dir + os.sep):
+            raise ValueError("Invalid checkpoint path")
+        return cp_file
 
     def create_checkpoint(self, notebook_key: str, notebook_data: dict, label: str = None):
         cp_id = f"cp-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
-        safe_key = self._safe_key(notebook_key)
-        cp_dir = os.path.join(self.checkpoints_dir, safe_key)
+        cp_dir = self._safe_checkpoint_dir(notebook_key)
         os.makedirs(cp_dir, exist_ok=True)
         now_iso = datetime.datetime.utcnow().isoformat() + "Z"
         record = {
@@ -409,14 +429,13 @@ class WorkspaceManager:
             "cellCount": len((notebook_data or {}).get("cells", [])),
             "notebook": notebook_data,
         }
-        cp_file = os.path.join(cp_dir, f"{cp_id}.json")
+        cp_file = self._safe_checkpoint_file(notebook_key, cp_id)
         with open(cp_file, "w", encoding="utf-8") as fh:
             json.dump(record, fh, indent=2)
         return {k: v for k, v in record.items() if k != "notebook"}
 
     def list_checkpoints(self, notebook_key: str):
-        safe_key = self._safe_key(notebook_key)
-        cp_dir = os.path.join(self.checkpoints_dir, safe_key)
+        cp_dir = self._safe_checkpoint_dir(notebook_key)
         if not os.path.isdir(cp_dir):
             return []
         items = []
@@ -440,18 +459,14 @@ class WorkspaceManager:
         return items
 
     def get_checkpoint(self, notebook_key: str, cp_id: str):
-        safe_key = self._safe_key(notebook_key)
-        safe_id = os.path.basename(cp_id)
-        cp_file = os.path.join(self.checkpoints_dir, safe_key, f"{safe_id}.json")
+        cp_file = self._safe_checkpoint_file(notebook_key, cp_id)
         if not os.path.isfile(cp_file):
             raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
         with open(cp_file, "r", encoding="utf-8") as fh:
             return json.load(fh)
 
     def delete_checkpoint(self, notebook_key: str, cp_id: str):
-        safe_key = self._safe_key(notebook_key)
-        safe_id = os.path.basename(cp_id)
-        cp_file = os.path.join(self.checkpoints_dir, safe_key, f"{safe_id}.json")
+        cp_file = self._safe_checkpoint_file(notebook_key, cp_id)
         if not os.path.isfile(cp_file):
             raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
         os.remove(cp_file)
@@ -504,6 +519,40 @@ def _render_simple_md_to_html(md_text: str) -> str:
     return "\n".join(out)
 
 
+def _sanitize_export_html(raw_html: str) -> str:
+    """Strip executable tags, inline event handlers, and scriptable URIs from exported HTML/SVG."""
+    s = str(raw_html or "")
+    # Remove dangerous container tags and their contents
+    s = re.sub(
+        r"(?is)<\s*(script|iframe|object|embed|applet|foreignobject|meta|base|link|form)\b[^>]*>.*?</\s*\1\s*>",
+        "",
+        s,
+    )
+    # Remove self-closing or unclosed dangerous tags
+    s = re.sub(
+        r"(?is)<\s*(script|iframe|object|embed|applet|foreignobject|meta|base|link|form)\b[^>]*/?>",
+        "",
+        s,
+    )
+    # Remove inline event handler attributes (onload=, onerror=, onclick=, etc.)
+    s = re.sub(r'(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", s)
+    # Neutralize javascript:, vbscript:, and data:text/html URIs in href/src/xlink:href/action
+    s = re.sub(
+        r'(?is)((?:xlink:)?(?:href|src|action|formaction)\s*=\s*["\']?\s*)(?:javascript|vbscript|data\s*:\s*text/html)\s*:',
+        r"\1#blocked:",
+        s,
+    )
+    return s
+
+
+def _safe_b64_image(raw_val) -> str:
+    txt = "".join(raw_val) if isinstance(raw_val, list) else str(raw_val or "")
+    cleaned = re.sub(r"\s+", "", txt)
+    if not cleaned or not re.fullmatch(r"[A-Za-z0-9+/=]+", cleaned):
+        return ""
+    return cleaned
+
+
 def _render_outputs_html(outputs: list) -> str:
     parts = []
     for out in outputs or []:
@@ -518,14 +567,20 @@ def _render_outputs_html(outputs: list) -> str:
             data = out.get("data") or {}
             if "text/html" in data:
                 val = data["text/html"]
-                parts.append(f"<div class='out-html'>{''.join(val) if isinstance(val, list) else val}</div>")
+                raw = "".join(val) if isinstance(val, list) else str(val)
+                parts.append(f"<div class='out-html'>{_sanitize_export_html(raw)}</div>")
             elif "image/svg+xml" in data:
                 val = data["image/svg+xml"]
-                parts.append(f"<div class='out-svg'>{''.join(val) if isinstance(val, list) else val}</div>")
+                raw = "".join(val) if isinstance(val, list) else str(val)
+                parts.append(f"<div class='out-svg'>{_sanitize_export_html(raw)}</div>")
             elif "image/png" in data:
-                parts.append(f"<div class='out-img'><img src='data:image/png;base64,{data['image/png']}'/></div>")
+                b64 = _safe_b64_image(data["image/png"])
+                if b64:
+                    parts.append(f"<div class='out-img'><img src='data:image/png;base64,{b64}'/></div>")
             elif "image/jpeg" in data:
-                parts.append(f"<div class='out-img'><img src='data:image/jpeg;base64,{data['image/jpeg']}'/></div>")
+                b64 = _safe_b64_image(data["image/jpeg"])
+                if b64:
+                    parts.append(f"<div class='out-img'><img src='data:image/jpeg;base64,{b64}'/></div>")
             elif "text/plain" in data:
                 val = data["text/plain"]
                 txt = "".join(val) if isinstance(val, list) else str(val)
@@ -1295,6 +1350,18 @@ class TerminalSession:
     def _exec_shell(self, cmd: str, timeout: float):
         with self._lock:
             try:
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("CF_CLUSTER_TOKEN", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY")
+                }
+                clean_env.update(
+                    {
+                        "PYTHONUNBUFFERED": "1",
+                        "PYTHONIOENCODING": "utf-8",
+                        "TERM": "xterm-256color",
+                    }
+                )
                 popen_kwargs = {
                     "cwd": self.cwd,
                     "stdin": subprocess.DEVNULL,
@@ -1303,12 +1370,7 @@ class TerminalSession:
                     "text": True,
                     "encoding": "utf-8",
                     "errors": "replace",
-                    "env": {
-                        **os.environ,
-                        "PYTHONUNBUFFERED": "1",
-                        "PYTHONIOENCODING": "utf-8",
-                        "TERM": "xterm-256color",
-                    },
+                    "env": clean_env,
                 }
                 if os.name == "nt":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)

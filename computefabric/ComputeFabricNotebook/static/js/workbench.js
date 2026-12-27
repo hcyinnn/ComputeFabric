@@ -950,14 +950,16 @@ function renderFilteredVariablesList() {
         return;
     }
     listEl.innerHTML = vars.map(v => {
-        const safeJsName = escapeHtml(v.name).replace(/'/g, "\\'");
+        const jsArg = typeof cfJsArg === 'function'
+            ? cfJsArg(v.name)
+            : escapeHtml(JSON.stringify(String(v.name ?? '')));
         return `
-            <div class="var-row var-row-clickable" onclick="openVariablePreviewInSplit('${safeJsName}')" title="Click to inspect in Split Pane">
+            <div class="var-row var-row-clickable" onclick="openVariablePreviewInSplit(${jsArg})" title="Click to inspect in Split Pane">
                 <div class="var-row-head">
                     <span class="var-name">${escapeHtml(v.name)}</span>
                     <span class="var-type">${escapeHtml(v.type)}</span>
                     ${v.shape ? `<span class="var-shape">${escapeHtml(v.shape)}</span>` : ''}
-                    <button type="button" class="mini-icon-btn danger" onclick="event.stopPropagation(); deleteKernelVariable('${safeJsName}')" title="Delete variable">&times;</button>
+                    <button type="button" class="mini-icon-btn danger" onclick="event.stopPropagation(); deleteKernelVariable(${jsArg})" title="Delete variable">&times;</button>
                 </div>
                 <div class="var-preview" title="${escapeHtml(v.preview)}">${escapeHtml(v.preview)}</div>
             </div>
@@ -1681,11 +1683,12 @@ async function exportNotebookAs(fmt) {
         if (!res.ok) throw new Error(data.error || 'Export failed');
 
         if (fmt === 'pdf_html') {
-            const win = window.open('', '_blank');
+            // Render print view in an isolated blob document without window.opener access
+            const blob = new Blob([data.content], { type: 'text/html;charset=utf-8' });
+            const printUrl = URL.createObjectURL(blob);
+            const win = window.open(printUrl, '_blank', 'noopener,noreferrer');
+            setTimeout(() => URL.revokeObjectURL(printUrl), 60000);
             if (win) {
-                win.document.open();
-                win.document.write(data.content);
-                win.document.close();
                 showToast('Opened print-ready PDF view', 'success');
                 return;
             }

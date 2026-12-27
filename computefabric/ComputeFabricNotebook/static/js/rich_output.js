@@ -161,12 +161,19 @@ function renderMarkdownWithMath(mdSource) {
     working = working.replace(/@@CFCODE_(\d+)@@/g, (_, idx) => codePlaceholders[Number(idx)]);
 
     let html = typeof marked !== 'undefined' ? marked.parse(working) : `<pre>${escapeHtml(working)}</pre>`;
+    html = html.replace(/@@CFMATH_(\d+)@@/g, (_, idx) => mathPlaceholders[Number(idx)] || '');
     if (typeof DOMPurify !== 'undefined') {
-        html = DOMPurify.sanitize(html);
+        html = DOMPurify.sanitize(html, {
+            ADD_TAGS: [
+                'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'msubsup',
+                'mfrac', 'msqrt', 'mroot', 'mtext', 'mspace', 'mtable', 'mtr', 'mtd',
+                'mover', 'munder', 'munderover', 'mpadded', 'mphantom', 'mstyle', 'annotation',
+            ],
+            ADD_ATTR: ['encoding', 'mathvariant', 'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'aria-hidden'],
+        });
     } else {
         html = `<pre>${escapeHtml(working)}</pre>`;
     }
-    html = html.replace(/@@CFMATH_(\d+)@@/g, (_, idx) => mathPlaceholders[Number(idx)]);
     return html;
 }
 
