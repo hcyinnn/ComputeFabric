@@ -18,6 +18,7 @@ const OPS_ICONS = {
     tag: `<svg class="ops-btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>`,
     eye: `<svg class="ops-btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
     copy: `<svg class="ops-btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+    bolt: `<svg class="ops-tab-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
 };
 
 const opsState = {
@@ -39,6 +40,9 @@ const opsState = {
     patchCanary: true,
     auditEvents: [],
     auditVerification: null,
+    burstTemplates: [],
+    burstBootstrapScript: '',
+    burstBootstrapMeta: null,
 };
 
 function opsEsc(s) {
@@ -70,6 +74,7 @@ function opsToast(msg, type = 'info') {
 function renderClusterModalTabsBar(activeTab) {
     const tabs = [
         { id: 'cluster', label: 'Cluster', icon: OPS_ICONS.cluster },
+        { id: 'burst', label: 'Cloud Burst', icon: OPS_ICONS.bolt },
         { id: 'patch', label: 'Patch Manager', icon: OPS_ICONS.patch },
         { id: 'systems', label: 'Systems Manager', icon: OPS_ICONS.systems },
         { id: 'audit', label: 'Audit Log', icon: OPS_ICONS.lock },
@@ -92,10 +97,10 @@ function renderClusterModalTabsBar(activeTab) {
 }
 
 function switchClusterModalTab(tabId) {
-    if (!['cluster', 'patch', 'systems', 'audit'].includes(tabId)) return;
+    if (!['cluster', 'burst', 'patch', 'systems', 'audit'].includes(tabId)) return;
     window.activeClusterModalTab = tabId;
 
-    ['cluster', 'patch', 'systems', 'audit'].forEach(id => {
+    ['cluster', 'burst', 'patch', 'systems', 'audit'].forEach(id => {
         const btn = document.getElementById(`ops-tab-btn-${id}`);
         const pane = document.getElementById(`ops-pane-${id}`);
         if (btn) {
@@ -105,7 +110,9 @@ function switchClusterModalTab(tabId) {
         if (pane) pane.classList.toggle('hidden', id !== tabId);
     });
 
-    if (tabId === 'patch') {
+    if (tabId === 'burst') {
+        loadBurstTabData();
+    } else if (tabId === 'patch') {
         loadPatchTabData();
     } else if (tabId === 'systems') {
         loadSystemsTabData();
@@ -878,4 +885,211 @@ function renderAuditTab() {
             </div>
         </div>
     `;
+}
+
+// ── Cloud Burst Templates & Verified Bootstrap Generator Tab ───────────────
+
+async function loadBurstTabData() {
+    const pane = document.getElementById('ops-pane-burst');
+    if (pane && !opsState.burstTemplates.length) {
+        pane.innerHTML = '<div class="ops-empty">Loading Cloud Burst templates…</div>';
+    }
+    try {
+        const res = await opsFetchJson('/api/cloud-burst/templates');
+        opsState.burstTemplates = res.data?.templates || [];
+        renderBurstTab();
+    } catch (err) {
+        if (pane) pane.innerHTML = `<div class="ops-empty">Could not load Cloud Burst templates: ${opsEsc(err.message)}</div>`;
+    }
+}
+
+function renderBurstTab() {
+    const pane = document.getElementById('ops-pane-burst');
+    if (!pane) return;
+    const templates = opsState.burstTemplates || [];
+    const rowsHtml = templates.length
+        ? templates.map(t => {
+            const cfg = t.config || {};
+            const cloudId = cfg.cloudId || cfg.instanceId || cfg.podId || '';
+            return `
+                <tr>
+                    <td>
+                        <div class="ops-cell-primary">${opsEsc(t.name)}</div>
+                        <div class="ops-cell-sub"><code>${opsEsc(t.id)}</code></div>
+                    </td>
+                    <td><span class="ops-mini-pill">${opsEsc(t.provider)}</span></td>
+                    <td class="tabular">${Number(t.idleShutdownMinutes ?? 15)} min</td>
+                    <td><code>${opsEsc(cloudId || '—')}</code></td>
+                    <td>
+                        <div class="ops-row-actions">
+                            <button type="button" class="worker-run-btn" onclick="opsTriggerBurstTemplate(${opsJsArg(t.id)})" title="Wake/start cloud worker for this template">Burst Now</button>
+                            <button type="button" class="worker-secondary-btn" onclick="opsCopyBurstSnippet(${opsJsArg(t.id)})" title="Copy @cf.remote() Python decorator">Decorator</button>
+                            <button type="button" class="mini-icon-btn danger" onclick="opsDeleteBurstTemplate(${opsJsArg(t.id)})" title="Delete template">&times;</button>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        }).join('')
+        : '<tr><td colspan="5" class="ops-empty">No Cloud Burst templates saved yet. Create one below for <code>@cf.remote(auto_burst="...")</code>.</td></tr>';
+
+    const scriptBox = opsState.burstBootstrapScript
+        ? `
+            <div style="margin-top:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                    <span class="ops-cell-sub">SHA-256 Verified Bootstrap Script (node: <code>${opsEsc(opsState.burstBootstrapMeta?.nodeName || '')}</code> · port <code>${opsEsc(opsState.burstBootstrapMeta?.listenPort || 8765)}</code>)</span>
+                    <button type="button" class="worker-secondary-btn" onclick="opsCopyBurstBootstrap()">${OPS_ICONS.copy} Copy Script</button>
+                </div>
+                <pre style="max-height:170px;overflow:auto;padding:10px;border-radius:6px;background:var(--bg-subtle, rgba(0,0,0,0.22));font-size:11px;line-height:1.45;margin:0;">${opsEsc(opsState.burstBootstrapScript)}</pre>
+            </div>
+        `
+        : '';
+
+    pane.innerHTML = `
+        <div class="ops-section">
+            <div class="ops-section-head">
+                <div>
+                    <div class="ops-section-title">Cloud GPU Burst Templates</div>
+                    <div class="ops-section-sub">
+                        Auto-wake AWS EC2, RunPod, Vast.ai, or custom GPU VMs on demand via <code>@cf.remote(gpu=1, auto_burst="&lt;template&gt;")</code> with idle auto-stop.
+                    </div>
+                </div>
+                <button type="button" class="worker-secondary-btn" onclick="loadBurstTabData()">${OPS_ICONS.refresh} Refresh</button>
+            </div>
+            <div class="ops-table-wrap">
+                <table class="ops-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+                    <thead>
+                        <tr>
+                            <th style="text-align:left;padding:6px;">Template</th>
+                            <th style="text-align:left;padding:6px;">Provider</th>
+                            <th style="text-align:left;padding:6px;">Idle Stop</th>
+                            <th style="text-align:left;padding:6px;">Linked Node</th>
+                            <th style="text-align:left;padding:6px;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="ops-section">
+            <div class="ops-section-title">Create Burst Template</div>
+            <form class="ops-baseline-form" onsubmit="opsCreateBurstTemplate(event)">
+                <div class="ops-form-row" style="flex-wrap:wrap;gap:8px;">
+                    <input type="text" id="ops-burst-name" class="cloud-input ops-flex-1" placeholder="e.g. a100-training" required />
+                    <select id="ops-burst-provider" class="ops-select">
+                        <option value="aws-ec2">AWS EC2</option>
+                        <option value="runpod">RunPod</option>
+                        <option value="vast-ai">Vast.ai</option>
+                        <option value="custom">Custom VM</option>
+                    </select>
+                    <input type="text" id="ops-burst-cloud-id" class="cloud-input" style="max-width:170px;" placeholder="Saved Cloud Node ID (opt)" />
+                    <input type="number" id="ops-burst-idle" class="cloud-input" style="max-width:95px;" value="15" min="0" max="1440" title="Idle auto-stop minutes (0 = disabled)" />
+                    <button type="submit" class="worker-run-btn">Save Template</button>
+                </div>
+            </form>
+        </div>
+
+        <div class="ops-section">
+            <div class="ops-section-title">SHA-256 Verified Cloud VM Bootstrap Generator</div>
+            <div class="ops-section-sub" style="margin-bottom:8px;">
+                Generates hardened cloud-init / user-data that downloads <code>computefabric-agent-linux-x86_64.run</code>, verifies its SHA-256 against <code>SHA256SUMS.txt</code>, and starts a supervised worker.
+            </div>
+            <form class="ops-baseline-form" onsubmit="opsGenerateBurstBootstrap(event)">
+                <div class="ops-form-row" style="flex-wrap:wrap;gap:8px;">
+                    <input type="text" id="ops-boot-name" class="cloud-input ops-flex-1" value="cf-burst-gpu" placeholder="Worker node name" />
+                    <input type="number" id="ops-boot-port" class="cloud-input" style="max-width:100px;" value="8765" min="1024" max="65535" />
+                    <button type="submit" class="worker-secondary-btn">Generate Bootstrap Script</button>
+                </div>
+            </form>
+            ${scriptBox}
+        </div>
+    `;
+}
+
+async function opsCreateBurstTemplate(event) {
+    event.preventDefault();
+    const name = document.getElementById('ops-burst-name')?.value?.trim() || '';
+    const provider = document.getElementById('ops-burst-provider')?.value || 'aws-ec2';
+    const cloudId = document.getElementById('ops-burst-cloud-id')?.value?.trim() || '';
+    const idleShutdownMinutes = parseInt(document.getElementById('ops-burst-idle')?.value || '15', 10);
+    if (!name) return;
+    try {
+        const { ok, data } = await opsFetchJson('/api/cloud-burst/templates', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name,
+                provider,
+                idleShutdownMinutes: Number.isFinite(idleShutdownMinutes) ? idleShutdownMinutes : 15,
+                config: cloudId ? { cloudId } : {},
+            }),
+        });
+        if (!ok) throw new Error(data.error || 'Failed to save template');
+        opsToast(`Saved Cloud Burst template "${name}"`, 'success');
+        await loadBurstTabData();
+    } catch (err) {
+        opsToast(err.message || 'Save failed', 'error');
+    }
+}
+
+async function opsDeleteBurstTemplate(tplId) {
+    try {
+        const { ok, data } = await opsFetchJson(`/api/cloud-burst/templates/${encodeURIComponent(tplId)}`, { method: 'DELETE' });
+        if (!ok) throw new Error(data.error || 'Delete failed');
+        opsToast('Deleted burst template', 'info');
+        await loadBurstTabData();
+    } catch (err) {
+        opsToast(err.message || 'Delete failed', 'error');
+    }
+}
+
+async function opsTriggerBurstTemplate(tplId) {
+    try {
+        opsToast('Triggering Cloud Burst wake/connect…', 'info');
+        const { ok, data } = await opsFetchJson('/api/cloud-burst/trigger', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ templateId: tplId, waitSec: 30 }),
+        });
+        if (!ok) throw new Error(data.error || 'Burst trigger failed');
+        opsToast(`Cloud Burst ready: ${data.nodeName || data.nodeId || 'connected'}`, 'success');
+    } catch (err) {
+        opsToast(err.message || 'Burst trigger failed', 'error');
+    }
+}
+
+function opsCopyBurstSnippet(tplId) {
+    const snippet = `@cf.remote(gpu=1, auto_burst=${JSON.stringify(tplId)}, idle_stop_min=15)\ndef train_step(cfg):\n    ...\n`;
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(snippet).then(() => opsToast('Copied @cf.remote() burst snippet', 'success'));
+    } else {
+        opsToast(snippet, 'info');
+    }
+}
+
+async function opsGenerateBurstBootstrap(event) {
+    event.preventDefault();
+    const nodeName = document.getElementById('ops-boot-name')?.value?.trim() || 'cf-burst-gpu';
+    const listenPort = parseInt(document.getElementById('ops-boot-port')?.value || '8765', 10);
+    try {
+        const { ok, data } = await opsFetchJson('/api/cloud-burst/bootstrap-script', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nodeName, listenPort }),
+        });
+        if (!ok) throw new Error(data.error || 'Bootstrap generation failed');
+        opsState.burstBootstrapScript = data.script || '';
+        opsState.burstBootstrapMeta = { nodeName: data.nodeName, listenPort: data.listenPort };
+        renderBurstTab();
+        opsToast('Generated SHA-256 verified bootstrap script', 'success');
+    } catch (err) {
+        opsToast(err.message || 'Bootstrap generation failed', 'error');
+    }
+}
+
+function opsCopyBurstBootstrap() {
+    if (!opsState.burstBootstrapScript) return;
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(opsState.burstBootstrapScript).then(() => opsToast('Copied bootstrap script', 'success'));
+    }
 }

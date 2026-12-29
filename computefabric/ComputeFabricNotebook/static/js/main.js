@@ -2448,6 +2448,7 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
             </div>
             <div class="modal-body">
                 <div id="ops-pane-cluster" class="ops-tab-pane ${activeTab === 'cluster' ? '' : 'hidden'}">${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}</div>
+                <div id="ops-pane-burst" class="ops-tab-pane ${activeTab === 'burst' ? '' : 'hidden'}"></div>
                 <div id="ops-pane-patch" class="ops-tab-pane ${activeTab === 'patch' ? '' : 'hidden'}"></div>
                 <div id="ops-pane-systems" class="ops-tab-pane ${activeTab === 'systems' ? '' : 'hidden'}"></div>
                 <div id="ops-pane-audit" class="ops-tab-pane ${activeTab === 'audit' ? '' : 'hidden'}"></div>
@@ -2457,7 +2458,9 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
 
     document.body.appendChild(modal);
     requestAnimationFrame(() => modal.classList.add('open'));
-    if (activeTab === 'patch' && typeof loadPatchTabData === 'function') {
+    if (activeTab === 'burst' && typeof loadBurstTabData === 'function') {
+        loadBurstTabData();
+    } else if (activeTab === 'patch' && typeof loadPatchTabData === 'function') {
         loadPatchTabData(false);
     } else if (activeTab === 'systems' && typeof loadSystemsTabData === 'function') {
         loadSystemsTabData();

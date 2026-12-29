@@ -1877,8 +1877,15 @@ def api_blob_item(sha256):
         return _proxy_comm("DELETE", f"/blobs/{safe_sha}")
     try:
         resp = requests.get(f"{COMM_SERVER_URL}/blobs/{safe_sha}", headers=_comm_headers(), timeout=60)
-        ct = resp.headers.get("Content-Type", "application/octet-stream")
-        return Response(resp.content, status=resp.status_code, content_type=ct)
+        ct = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
+        # Never execute uploaded HTML/SVG/JS inline in the authenticated Notebook origin
+        if ct in ("text/html", "application/xhtml+xml", "image/svg+xml", "text/javascript", "application/javascript"):
+            ct = "application/octet-stream"
+        out = Response(resp.content, status=resp.status_code, content_type=ct)
+        out.headers["X-Content-Type-Options"] = "nosniff"
+        if resp.status_code == 200:
+            out.headers["Content-Disposition"] = f'attachment; filename="{safe_sha[:16]}.bin"'
+        return out
     except Exception as e:
         return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
 

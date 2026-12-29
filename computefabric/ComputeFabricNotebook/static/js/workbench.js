@@ -1229,8 +1229,11 @@ async function refreshCheckpointsSidebar() {
             html += batches.map(b => {
                 const statusColor = b.status === 'completed' ? 'var(--accent-green, #22c55e)'
                     : (b.status === 'failed' ? 'var(--accent-red, #ef4444)' : 'var(--accent-blue, #3b82f6)');
-                const pct = b.totalShards > 0 ? Math.round((b.completedShards / b.totalShards) * 100) : 0;
-                const copyCmd = `cf.map(fn, items, batch_id=${JSON.stringify(b.batchId)})`;
+                const total = Number(b.totalItems ?? b.totalShards ?? 0);
+                const done = Number(b.completedItems ?? b.completedShards ?? 0);
+                const failed = Number(b.failedItems ?? b.failedShards ?? 0);
+                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                const copyCmd = `cf.map(fn, items, checkpoint_id=${JSON.stringify(b.batchId)})`;
                 return `
                     <div class="checkpoint-row">
                         <div class="checkpoint-info">
@@ -1238,7 +1241,7 @@ async function refreshCheckpointsSidebar() {
                                 <span style="font-family:var(--font-mono);font-size:11px;">${escapeHtml(b.batchId)}</span>
                                 <span style="font-size:10px;color:${statusColor};font-weight:600;">${escapeHtml(b.status)}</span>
                             </div>
-                            <div class="checkpoint-meta">${b.completedShards}/${b.totalShards} shards (${pct}%)${b.failedShards ? ` &middot; ${b.failedShards} failed` : ''}</div>
+                            <div class="checkpoint-meta">${done}/${total} shards (${pct}%)${failed ? ` &middot; ${failed} failed` : ''}</div>
                         </div>
                         <div class="checkpoint-actions">
                             <button type="button" class="mini-btn" onclick="navigator.clipboard && navigator.clipboard.writeText(${cfJsArg(copyCmd)}).then(() => showToast('Copied resume snippet', 'success'))" title="Copy cf.map() resume snippet">Resume</button>
@@ -2160,14 +2163,32 @@ async function openExperimentRunInSplit(runId) {
             return `<div style="margin-bottom:10px;"><strong>${escapeHtml(k)}</strong> (latest: <code>${escapeHtml(latest)}</code>, ${pts.length} pts)${_buildRunMetricSparklineSvg({ [k]: pts })}</div>`;
         }).join('') || '<div class="sidebar-empty">No metrics logged</div>';
 
-        const pane = document.getElementById('split-pane-container');
+        const artifacts = Array.isArray(r.artifacts) ? r.artifacts : [];
+        const artifactsHtml = artifacts.length
+            ? artifacts.map(a => {
+                const sz = a.sizeBytes >= 1048576
+                    ? `${(a.sizeBytes / 1048576).toFixed(2)} MB`
+                    : `${Math.max(1, Math.round((a.sizeBytes || 0) / 1024))} KB`;
+                const dlUrl = `/api/blobs/${encodeURIComponent(a.sha256)}`;
+                return `
+                    <tr>
+                        <td><code>${escapeHtml(a.name || a.sha256.slice(0, 12))}</code></td>
+                        <td class="tabular">${escapeHtml(sz)}</td>
+                        <td><code title="${escapeHtml(a.sha256)}">${escapeHtml(String(a.sha256 || '').slice(0, 12))}</code></td>
+                        <td><a class="mini-btn" href="${dlUrl}" download="${escapeHtml(a.name || 'artifact.bin')}" style="text-decoration:none;">Download</a></td>
+                    </tr>
+                `;
+            }).join('')
+            : '<tr><td colspan="4" class="sidebar-empty">No artifacts logged (use <code>cf.log_artifact(path)</code>)</td></tr>';
+
+        const pane = document.getElementById('split-pane-right');
         if (pane) {
             splitPaneOpen = true;
             pane.classList.remove('hidden');
             pane.innerHTML = `
                 <div class="split-pane-header">
-                    <span>Run: ${escapeHtml(r.name)} (${escapeHtml(r.experimentName)})</span>
-                    <button type="button" class="mini-icon-btn" onclick="closeSplitPane()" title="Close">&times;</button>
+                    <span>Run: <strong>${escapeHtml(r.name)}</strong> (${escapeHtml(r.experimentName)})</span>
+                    <button type="button" class="mini-icon-btn" onclick="toggleSplitPane()" title="Close Split Pane">${CF_SVG_ICONS.close}</button>
                 </div>
                 <div class="split-pane-body" style="padding:14px;overflow:auto;">
                     <div style="margin-bottom:12px;">Status: <strong>${escapeHtml(r.status)}</strong> &middot; Node: <code>${escapeHtml(r.nodeId)}</code></div>
@@ -2175,6 +2196,10 @@ async function openExperimentRunInSplit(runId) {
                     <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:14px;">${paramsHtml}</table>
                     <h4 style="margin:8px 0 4px;">Metrics</h4>
                     ${metricsHtml}
+                    <h4 style="margin:12px 0 4px;">Artifacts</h4>
+                    <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                        <tbody>${artifactsHtml}</tbody>
+                    </table>
                 </div>
             `;
         }
@@ -2198,6 +2223,12 @@ function exportExperimentsCsv() {
     const filterEl = document.getElementById('experiments-filter-select');
     const expId = (filterEl && filterEl.value) ? filterEl.value : 'all';
     window.location.href = `/api/experiments/${encodeURIComponent(expId)}/export?format=csv`;
+}
+
+function exportExperimentsMlflowJson() {
+    const filterEl = document.getElementById('experiments-filter-select');
+    const expId = (filterEl && filterEl.value) ? filterEl.value : 'all';
+    window.location.href = `/api/experiments/${encodeURIComponent(expId)}/export?format=mlflow_json`;
 }
 
 async function openExperimentComparisonSplit() {
@@ -2272,14 +2303,18 @@ async function openExperimentComparisonSplit() {
             return `<tr>${cells}</tr>`;
         }).join('');
 
-        const pane = document.getElementById('split-pane-container');
+        const pane = document.getElementById('split-pane-right');
         if (pane) {
             splitPaneOpen = true;
             pane.classList.remove('hidden');
             pane.innerHTML = `
                 <div class="split-pane-header">
-                    <span>Experiment Comparison (${runs.length} runs)</span>
-                    <button type="button" class="mini-icon-btn" onclick="closeSplitPane()" title="Close">&times;</button>
+                    <span><strong>Experiment Comparison</strong> (${runs.length} runs)</span>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                        <button type="button" class="mini-btn" onclick="exportExperimentsCsv()" title="Export CSV">CSV</button>
+                        <button type="button" class="mini-btn" onclick="exportExperimentsMlflowJson()" title="Export MLflow JSON">MLflow JSON</button>
+                        <button type="button" class="mini-icon-btn" onclick="toggleSplitPane()" title="Close Split Pane">${CF_SVG_ICONS.close}</button>
+                    </div>
                 </div>
                 <div class="split-pane-body" style="padding:14px;overflow:auto;">
                     ${chartsHtml || '<div class="sidebar-empty">Log 2+ steps per metric to plot comparison curves.</div>'}
