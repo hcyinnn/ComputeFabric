@@ -80,14 +80,18 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
   if (!raw || typeof raw !== 'object') return {};
 
   const rawProvider = String(raw.provider || '').trim().toLowerCase();
-  let provider: 'none' | 'aws-ec2' | 'custom' = 'none';
+  let provider: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'custom' = 'none';
   if (rawProvider === 'aws-ec2' || rawProvider === 'aws') {
     provider = 'aws-ec2';
+  } else if (rawProvider === 'runpod') {
+    provider = 'runpod';
+  } else if (rawProvider === 'vastai' || rawProvider === 'vast') {
+    provider = 'vastai';
   } else if (rawProvider === 'custom') {
     provider = 'custom';
   } else if (raw.instanceId) {
     provider = 'aws-ec2';
-  } else if (raw.resolveCmd || raw.preConnectCmd) {
+  } else if (raw.resolveCmd || raw.preConnectCmd || raw.stopCmd) {
     provider = 'custom';
   }
 
@@ -99,6 +103,30 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
       throw new Error(`Invalid wsPort: ${raw.wsPort}`);
     }
     out.wsPort = portNum;
+  }
+
+  if (raw.idleShutdownMinutes !== undefined && raw.idleShutdownMinutes !== null && String(raw.idleShutdownMinutes).trim() !== '') {
+    const idleMin = Number(raw.idleShutdownMinutes);
+    if (!Number.isFinite(idleMin) || idleMin < 0 || idleMin > 1440) {
+      throw new Error(`Invalid idleShutdownMinutes (must be 0..1440): ${raw.idleShutdownMinutes}`);
+    }
+    out.idleShutdownMinutes = idleMin;
+  }
+
+  const rawStop = String(raw.stopAction || '').trim().toLowerCase();
+  if (rawStop && ['none', 'stop-instance', 'terminate-instance', 'custom-stop'].includes(rawStop)) {
+    out.stopAction = rawStop as CloudNodeHooks['stopAction'];
+  }
+
+  if (raw.stopCmd) {
+    if (!isCustomHooksEnabled()) {
+      throw new Error('Custom stopCmd hooks are disabled by default (set CF_ENABLE_CUSTOM_HOOKS=true to enable)');
+    }
+    const stopCmd = String(raw.stopCmd || '').trim();
+    if (stopCmd) {
+      out.stopCmd = stopCmd;
+      if (!out.stopAction || out.stopAction === 'none') out.stopAction = 'custom-stop';
+    }
   }
 
   if (provider === 'aws-ec2') {
@@ -123,6 +151,12 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
       }
       out.securityGroupId = sgId;
     }
+  } else if (provider === 'runpod' || provider === 'vastai') {
+    const pid = String(raw.providerId || raw.instanceId || '').trim();
+    if (pid && !/^[A-Za-z0-9._-]{1,64}$/.test(pid)) {
+      throw new Error(`Invalid ${provider} instance/pod ID`);
+    }
+    if (pid) out.providerId = pid;
   } else if (provider === 'custom') {
     if (!isCustomHooksEnabled()) {
       throw new Error('Custom shell hooks are disabled by default (set CF_ENABLE_CUSTOM_HOOKS=true to enable)');
@@ -131,7 +165,7 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
     const preConnectCmd = String(raw.preConnectCmd || '').trim();
     if (resolveCmd) out.resolveCmd = resolveCmd;
     if (preConnectCmd) out.preConnectCmd = preConnectCmd;
-    if (!resolveCmd && !preConnectCmd) {
+    if (!resolveCmd && !preConnectCmd && !out.stopCmd) {
       out.provider = 'none';
     }
   }
@@ -160,11 +194,15 @@ export function summarizeHooksForUi(hooks?: CloudNodeHooks | null) {
   return {
     provider: h.provider || 'none',
     instanceId: h.instanceId || '',
+    providerId: h.providerId || '',
     region: h.region || '',
     securityGroupId: h.securityGroupId || '',
     wsPort: h.wsPort || 8765,
     resolveCmd: h.resolveCmd || '',
     preConnectCmd: h.preConnectCmd || '',
+    stopAction: h.stopAction || 'none',
+    stopCmd: h.stopCmd || '',
+    idleShutdownMinutes: Number(h.idleShutdownMinutes || 0),
     hasResolveHook: Boolean(
       (h.provider === 'aws-ec2' && h.instanceId) || (h.resolveCmd && h.resolveCmd.trim())
     ),
@@ -472,4 +510,110 @@ export async function runCloudNodeHooks(
 
 export function resetHookCooldown(cloudId: string): void {
   lastHookRunMap.delete(cloudId);
+}
+
+export async function runCloudNodeStopAction(
+  record: CloudNodeRecord,
+  apiKeys?: { runpodApiKey?: string; vastApiKey?: string },
+  reason: 'idle' | 'manual' = 'idle'
+): Promise<{ ok: boolean; action: string; message: string }> {
+  const hooks = record.hooks || {};
+  const action = hooks.stopAction || (hooks.stopCmd ? 'custom-stop' : 'stop-instance');
+  if (action === 'none') {
+    return { ok: true, action: 'none', message: 'No stopAction configured' };
+  }
+
+  try {
+    if (hooks.provider === 'aws-ec2' && hooks.instanceId) {
+      const subcmd = action === 'terminate-instance' ? 'terminate-instances' : 'stop-instances';
+      const args = ['ec2', subcmd, '--instance-ids', hooks.instanceId];
+      if (hooks.region) args.push('--region', hooks.region);
+      await execFileAsync('aws', args, HOOK_TIMEOUT_MS);
+      return {
+        ok: true,
+        action: subcmd,
+        message: `AWS EC2 ${subcmd} executed for ${hooks.instanceId} (${reason})`,
+      };
+    }
+
+    if (hooks.provider === 'runpod' && hooks.providerId) {
+      const key = (apiKeys?.runpodApiKey || process.env.RUNPOD_API_KEY || '').trim();
+      if (!key) {
+        return { ok: false, action: 'runpod-stop', message: 'RUNPOD_API_KEY not configured' };
+      }
+      const mutation =
+        action === 'terminate-instance'
+          ? `mutation($id: String!) { podTerminate(input: { podId: $id }) }`
+          : `mutation($id: String!) { podStop(input: { podId: $id }) { id desiredStatus } }`;
+      const resp = await fetch('https://api.runpod.io/graphql', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({ query: mutation, variables: { id: hooks.providerId } }),
+      });
+      if (!resp.ok) {
+        return { ok: false, action: 'runpod-stop', message: `RunPod API HTTP ${resp.status}` };
+      }
+      return {
+        ok: true,
+        action: action === 'terminate-instance' ? 'runpod-terminate' : 'runpod-stop',
+        message: `RunPod pod ${hooks.providerId} stopped (${reason})`,
+      };
+    }
+
+    if (hooks.provider === 'vastai' && hooks.providerId) {
+      const key = (apiKeys?.vastApiKey || process.env.VAST_API_KEY || '').trim();
+      if (!key) {
+        return { ok: false, action: 'vastai-stop', message: 'VAST_API_KEY not configured' };
+      }
+      const method = action === 'terminate-instance' ? 'DELETE' : 'PUT';
+      const resp = await fetch(
+        `https://console.vast.ai/api/v0/instances/${encodeURIComponent(hooks.providerId)}/`,
+        {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+          },
+          body: method === 'PUT' ? JSON.stringify({ state: 'stopped' }) : undefined,
+        }
+      );
+      if (!resp.ok) {
+        return { ok: false, action: 'vastai-stop', message: `Vast.ai API HTTP ${resp.status}` };
+      }
+      return {
+        ok: true,
+        action: method === 'DELETE' ? 'vastai-destroy' : 'vastai-stop',
+        message: `Vast.ai instance ${hooks.providerId} stopped (${reason})`,
+      };
+    }
+
+    if (hooks.stopCmd) {
+      if (!isCustomHooksEnabled()) {
+        return { ok: false, action: 'custom-stop', message: 'Custom hooks disabled' };
+      }
+      const env = {
+        CF_HOOK_EVENT: reason === 'idle' ? 'idle_stop' : 'manual_stop',
+        CF_CLOUD_ID: record.id,
+        CF_CLOUD_LABEL: record.label,
+        CF_CLOUD_WS_URL: record.wsUrl,
+      };
+      const { stdout } = await execShellAsync(hooks.stopCmd, env, HOOK_TIMEOUT_MS);
+      return {
+        ok: true,
+        action: 'custom-stop',
+        message: (stdout || `Custom stop hook executed (${reason})`).trim(),
+      };
+    }
+
+    return { ok: true, action: 'disconnect-only', message: `Disconnected idle cloud node (${reason})` };
+  } catch (err: any) {
+    return {
+      ok: false,
+      action,
+      message: String(err?.message || err),
+    };
+  }
 }

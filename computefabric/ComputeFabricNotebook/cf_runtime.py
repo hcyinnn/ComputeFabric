@@ -669,6 +669,129 @@ class ComputeFabricRuntime:
             raise RuntimeError(data.get("error") or f"torchrun failed: {data}")
         return data
 
+    # ── @cf.remote(...) Zero-Cold-Start / Auto-Burst Decorator ───────────────
+
+    def _find_matching_worker(self, target="auto", require_gpu=False, gpu_mem_gb=0):
+        try:
+            workers = self.cluster_info()
+        except Exception:
+            return None
+        for w in workers:
+            if target not in ("auto", "auto-gpu", "@all", "@gpu"):
+                if w.get("nodeId") != target and w.get("nodeName") != target:
+                    continue
+            if require_gpu or target in ("auto-gpu", "@gpu") or gpu_mem_gb > 0:
+                gpus = w.get("gpus") or []
+                if not gpus:
+                    continue
+                if gpu_mem_gb > 0:
+                    max_mem_gb = 0.0
+                    for g in gpus:
+                        mem_mb = g.get("memoryTotalMB") or g.get("memory_total_mb") or 0
+                        mem_bytes = g.get("memoryTotal") or g.get("vramTotal") or 0
+                        gb = (float(mem_mb) / 1024.0) if mem_mb else (float(mem_bytes) / (1024 ** 3))
+                        if gb > max_mem_gb:
+                            max_mem_gb = gb
+                    if max_mem_gb < float(gpu_mem_gb):
+                        continue
+            return w
+        return None
+
+    def trigger_cloud_burst(self, target: str, idle_stop_min: int = None, wait_sec: int = 30) -> dict:
+        payload = {"target": str(target), "waitSec": int(wait_sec)}
+        if idle_stop_min is not None:
+            payload["idleShutdownMinutes"] = float(idle_stop_min)
+        resp = requests.post(
+            f"{self.comm_server_url}/cloud-burst/trigger",
+            headers=self._headers(),
+            json=payload,
+            timeout=int(wait_sec) + 15,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def remote(
+        self,
+        fn=None,
+        *,
+        target: str = "auto",
+        require_gpu: bool = False,
+        gpu_mem_gb: float = 0,
+        auto_burst: str = None,
+        idle_stop_min: float = None,
+        timeout: int = 300,
+    ):
+        """Decorator turning any Python function into a cluster-routed remote callable.
+
+        Usage:
+            @cf.remote(require_gpu=True, auto_burst="aws-g5-spot", idle_stop_min=15)
+            def train(lr):
+                ...
+
+            res = train(1e-3)          # synchronous call
+            fut = train.submit(1e-3)   # async RemoteFuture
+            out = train.map([1e-3, 1e-4])  # parallel fan-out
+        """
+        runtime = self
+
+        def _decorate(func):
+            def _ensure_target():
+                matched = runtime._find_matching_worker(
+                    target=target, require_gpu=require_gpu, gpu_mem_gb=gpu_mem_gb
+                )
+                if matched:
+                    return matched["nodeId"] if target not in ("auto", "auto-gpu", "@all", "@gpu") else target
+                if auto_burst:
+                    burst_info = runtime.trigger_cloud_burst(
+                        auto_burst, idle_stop_min=idle_stop_min, wait_sec=30
+                    )
+                    return burst_info.get("nodeId") or target
+                return target
+
+            def _wrapper(*args, **kwargs):
+                eff_target = _ensure_target()
+                return runtime._execute_callable(
+                    func,
+                    args,
+                    kwargs,
+                    target=eff_target,
+                    timeout=timeout,
+                    require_gpu=bool(require_gpu or gpu_mem_gb > 0),
+                )
+
+            def _submit(*args, **kwargs):
+                eff_target = _ensure_target()
+                return runtime.submit(
+                    func,
+                    *args,
+                    target=eff_target,
+                    timeout=timeout,
+                    require_gpu=bool(require_gpu or gpu_mem_gb > 0),
+                    **kwargs,
+                )
+
+            def _map(items, checkpoint_id=None, chunk_size=None):
+                _ensure_target()
+                return runtime.map(
+                    func,
+                    items,
+                    chunk_size=chunk_size,
+                    timeout=timeout,
+                    require_gpu=bool(require_gpu or gpu_mem_gb > 0),
+                    checkpoint_id=checkpoint_id,
+                )
+
+            _wrapper.__name__ = getattr(func, "__name__", "remote_fn")
+            _wrapper.__doc__ = getattr(func, "__doc__", None)
+            _wrapper.submit = _submit
+            _wrapper.map = _map
+            _wrapper._cf_original = func
+            return _wrapper
+
+        if callable(fn):
+            return _decorate(fn)
+        return _decorate
+
     def get_param(self, name: str, default=None):
         """Fetch a Systems Manager parameter (decrypts secrets transparently on Head)."""
         import urllib.parse

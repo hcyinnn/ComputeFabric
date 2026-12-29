@@ -17,9 +17,11 @@ import {
   HookRunResult,
   resetHookCooldown,
   runCloudNodeHooks,
+  runCloudNodeStopAction,
   sanitizeHooksInput,
   summarizeHooksForUi,
 } from './hooks/cloudHooks';
+import { buildCloudBurstBootstrapScript } from './cloud/burstProviders';
 
 dotenv.config();
 
@@ -178,6 +180,7 @@ interface WorkerNode {
   cloudId?: string;
   ip: string;
   lastSeen: number;
+  lastTaskActivityAt?: number;
   specs: any;
   activeTasks: Set<string>;
   maxConcurrent: number;
@@ -221,6 +224,7 @@ const cloudReconnectTimers = new Map<string, NodeJS.Timeout>();
 const cloudRetryCounts = new Map<string, number>();
 const activeCloudSockets = new Map<string, WebSocket>();
 const drainingNodes = new Set<string>();
+const idleStoppingCloudIds = new Set<string>();
 
 interface PendingOp {
   requestId: string;
@@ -502,6 +506,7 @@ function dispatchTaskToNode(
       timer,
     });
     node.activeTasks.add(message.taskId);
+    node.lastTaskActivityAt = Date.now();
 
     const sent = sendToNode(nodeId, message);
     if (!sent) {
@@ -642,6 +647,13 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
       const specs = node.liveSpecsResult || node.specs || null;
       const draining = drainingNodes.has(node.nodeId);
       const cloudCfg = node.cloudId ? cloudMap.get(node.cloudId) : undefined;
+      const idleMin = Number(cloudCfg?.hooks?.idleShutdownMinutes || 0);
+      const idleSec =
+        node.activeTasks.size > 0
+          ? 0
+          : Math.max(0, Math.floor((Date.now() - (node.lastTaskActivityAt || node.lastSeen)) / 1000));
+      const idleShutdownRemainingSec =
+        idleMin > 0 ? Math.max(0, Math.round(idleMin * 60) - idleSec) : null;
       return {
         nodeId: node.nodeId,
         nodeName: node.nodeName,
@@ -651,6 +663,8 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
         wsUrl: cloudCfg?.wsUrl || null,
         hooks: cloudCfg ? summarizeHooksForUi(cloudCfg.hooks) : null,
         lastSeen: node.lastSeen,
+        idleSeconds: idleSec,
+        idleShutdownRemainingSec,
         activeTasks: node.activeTasks.size,
         maxConcurrent: node.maxConcurrent,
         draining,
@@ -2314,6 +2328,7 @@ function attachSocketHandlers(
           cloudId: opts.cloudId,
           ip: remoteIp,
           lastSeen: Date.now(),
+          lastTaskActivityAt: Date.now(),
           specs: data.specs || null,
           activeTasks: new Set<string>(),
           maxConcurrent: Math.max(1, Number(data.maxConcurrent || 2)),
@@ -2426,6 +2441,7 @@ function attachSocketHandlers(
         const node = nodes[senderNodeId];
         if (node) {
           node.lastSeen = Date.now();
+          node.lastTaskActivityAt = Date.now();
           node.activeTasks.delete(data.taskId);
         }
 
@@ -3657,6 +3673,224 @@ app.post('/orchestrate/torchrun', authMiddleware, async (req: Request, res: Resp
       nnodes,
       worldSize,
       results,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+// ── Cloud Idle Auto-Shutdown & GPU Burst Templates ───────────────────────────
+async function stopCloudNodeNow(cloudId: string, reason: 'idle' | 'manual') {
+  const rec = store.getCloudNode(cloudId);
+  if (!rec) return { ok: false, action: 'not_found', message: 'Cloud node not found' };
+
+  const timer = cloudReconnectTimers.get(cloudId);
+  if (timer) {
+    clearTimeout(timer);
+    cloudReconnectTimers.delete(cloudId);
+  }
+  const existingSock = activeCloudSockets.get(cloudId);
+  if (existingSock) {
+    activeCloudSockets.delete(cloudId);
+    try {
+      existingSock.close();
+    } catch {
+      // ignore
+    }
+  }
+  for (const [nid, n] of Object.entries(nodes)) {
+    if (n.cloudId === cloudId) {
+      drainingNodes.add(nid);
+      try {
+        n.ws.close();
+      } catch {
+        // ignore
+      }
+      delete nodes[nid];
+    }
+  }
+
+  const runpodKey = store.getParameterValue('RUNPOD_API_KEY')?.value || '';
+  const vastKey = store.getParameterValue('VAST_API_KEY')?.value || '';
+  const outcome = await runCloudNodeStopAction(
+    rec,
+    { runpodApiKey: runpodKey, vastApiKey: vastKey },
+    reason
+  );
+
+  store.updateCloudNodeConfig(cloudId, {
+    hooks: {
+      ...rec.hooks,
+      lastHookRunAt: Date.now(),
+      lastHookResult: outcome.message,
+    },
+  });
+  store.updateCloudNodeState(cloudId, {
+    status: outcome.ok ? 'stopped' : 'error',
+    lastError: outcome.ok ? null : outcome.message,
+  });
+  broadcastToBrowsers({
+    type: 'cluster_updated',
+    reason: reason === 'idle' ? 'cloud_idle_stopped' : 'cloud_manual_stopped',
+    cloudId,
+    message: outcome.message,
+  });
+  return outcome;
+}
+
+async function checkIdleCloudNodes() {
+  const now = Date.now();
+  const cloudRecords = store.getCloudNodes();
+  const byId = new Map(cloudRecords.map((c) => [c.id, c]));
+
+  for (const node of Object.values(nodes)) {
+    if (node.role !== 'worker' || !node.cloudId) continue;
+    if (node.activeTasks.size > 0) continue;
+    if (idleStoppingCloudIds.has(node.cloudId)) continue;
+    const rec = byId.get(node.cloudId);
+    const idleMin = Number(rec?.hooks?.idleShutdownMinutes || 0);
+    if (!rec || idleMin <= 0) continue;
+
+    const lastActivity = node.lastTaskActivityAt || node.lastSeen || now;
+    if (now - lastActivity >= idleMin * 60_000) {
+      idleStoppingCloudIds.add(rec.id);
+      console.log(
+        `[CloudIdle] Cloud node ${rec.label} (${rec.id}) idle for >= ${idleMin}m; triggering auto-stop...`
+      );
+      stopCloudNodeNow(rec.id, 'idle')
+        .catch((err) => console.warn('[CloudIdle] Stop failed:', err))
+        .finally(() => {
+          idleStoppingCloudIds.delete(rec.id);
+        });
+    }
+  }
+}
+
+const IDLE_CHECK_MS = Math.max(250, Number(process.env.CF_IDLE_CHECK_INTERVAL_MS || 30000));
+const idleMonitorTimer = setInterval(() => {
+  checkIdleCloudNodes().catch(() => {});
+}, IDLE_CHECK_MS);
+if (typeof idleMonitorTimer.unref === 'function') {
+  idleMonitorTimer.unref();
+}
+
+app.post('/cloud-nodes/:id/stop', authMiddleware, async (req: Request<{ id: string }>, res: Response) => {
+  const cloudId = String(req.params.id || '').trim();
+  const outcome = await stopCloudNodeNow(cloudId, 'manual');
+  if (outcome.action === 'not_found') {
+    res.status(404).json({ status: 'error', error: outcome.message });
+    return;
+  }
+  res.status(outcome.ok ? 200 : 502).json({ status: outcome.ok ? 'success' : 'error', ...outcome });
+});
+
+app.get('/cloud-burst/templates', authMiddleware, (_req: Request, res: Response) => {
+  res.json({ status: 'success', templates: store.listBurstTemplates() });
+});
+
+app.post('/cloud-burst/templates', authMiddleware, (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ status: 'error', error: 'Template name is required' });
+    return;
+  }
+  const tpl = store.upsertBurstTemplate({
+    id: req.body?.id,
+    name,
+    provider: String(req.body?.provider || 'aws-ec2'),
+    config: req.body?.config && typeof req.body.config === 'object' ? req.body.config : {},
+    idleShutdownMinutes: req.body?.idleShutdownMinutes ?? 15,
+  });
+  res.json({ status: 'success', template: tpl });
+});
+
+app.delete('/cloud-burst/templates/:id', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  const ok = store.deleteBurstTemplate(String(req.params.id || '').trim());
+  if (!ok) {
+    res.status(404).json({ status: 'error', error: 'Burst template not found' });
+    return;
+  }
+  res.json({ status: 'success', deleted: req.params.id });
+});
+
+app.post('/cloud-burst/bootstrap-script', authMiddleware, (req: Request, res: Response) => {
+  const nodeName = String(req.body?.nodeName || 'cf-burst-gpu').trim();
+  const token = String(req.body?.token || crypto.randomBytes(24).toString('hex')).trim();
+  const listenPort = Number(req.body?.listenPort || 8765);
+  const script = buildCloudBurstBootstrapScript({ nodeName, nodeToken: token, listenPort });
+  res.json({ status: 'success', nodeName, token, listenPort, script });
+});
+
+app.post('/cloud-burst/trigger', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const targetRef = String(req.body?.target || req.body?.cloudId || req.body?.templateId || '').trim();
+    const idleStopMin =
+      req.body?.idleShutdownMinutes !== undefined ? Number(req.body.idleShutdownMinutes) : undefined;
+    const waitSec = Math.min(Math.max(Number(req.body?.waitSec || 30), 2), 180);
+
+    // Match an existing saved cloud node by id or label first
+    let cloudRec =
+      store.getCloudNode(targetRef) ||
+      store.getCloudNodes().find((c) => c.label.toLowerCase() === targetRef.toLowerCase()) ||
+      null;
+
+    // Or match a saved burst template referencing a cloudNodeId
+    if (!cloudRec && targetRef) {
+      const tpl = store.getBurstTemplate(targetRef);
+      if (tpl && tpl.config?.cloudId) {
+        cloudRec = store.getCloudNode(String(tpl.config.cloudId));
+      }
+    }
+
+    if (!cloudRec) {
+      res.status(404).json({
+        status: 'error',
+        error: `No saved cloud node or burst template found for '${targetRef}'. Configure a cloud node or burst template first.`,
+      });
+      return;
+    }
+
+    if (idleStopMin !== undefined && Number.isFinite(idleStopMin) && idleStopMin >= 0) {
+      cloudRec =
+        store.updateCloudNodeConfig(cloudRec.id, {
+          hooks: { ...cloudRec.hooks, idleShutdownMinutes: idleStopMin },
+        }) || cloudRec;
+    }
+
+    resetHookCooldown(cloudRec.id);
+    if (hasActiveHooks(cloudRec.hooks)) {
+      const hookRes = await runCloudNodeHooks(cloudRec, { force: true, event: 'manual' });
+      if (hookRes.wsUrl && hookRes.wsUrl !== cloudRec.wsUrl) {
+        cloudRec = store.updateCloudNodeConfig(cloudRec.id, { wsUrl: hookRes.wsUrl }) || cloudRec;
+      }
+    }
+
+    if (cloudRec.wsUrl) {
+      connectCloudNode(cloudRec);
+    }
+
+    const deadline = Date.now() + waitSec * 1000;
+    while (Date.now() < deadline) {
+      const live = Object.values(nodes).find(
+        (n) => n.cloudId === cloudRec!.id && n.ws.readyState === WebSocket.OPEN
+      );
+      if (live) {
+        res.json({
+          status: 'success',
+          cloudId: cloudRec.id,
+          nodeId: live.nodeId,
+          nodeName: live.nodeName,
+          idleShutdownMinutes: Number(cloudRec.hooks?.idleShutdownMinutes || 0),
+        });
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    res.status(504).json({
+      status: 'error',
+      error: `Cloud burst target '${cloudRec.label}' did not connect within ${waitSec}s`,
+      cloudId: cloudRec.id,
     });
   } catch (err: any) {
     res.status(500).json({ status: 'error', error: String(err?.message || err) });

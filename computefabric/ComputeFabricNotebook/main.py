@@ -1754,6 +1754,35 @@ def api_orchestrate_torchrun():
     return _proxy_comm("POST", "/orchestrate/torchrun", json_body=request.get_json(silent=True) or {}, timeout=630)
 
 
+@app.route("/api/cloud-nodes/<cloud_id>/stop", methods=["POST"])
+def api_stop_cloud_node(cloud_id):
+    safe_id = urllib.parse.quote(cloud_id, safe="")
+    return _proxy_comm("POST", f"/cloud-nodes/{safe_id}/stop", json_body={}, timeout=30)
+
+
+@app.route("/api/cloud-burst/templates", methods=["GET", "POST"])
+def api_cloud_burst_templates():
+    if request.method == "POST":
+        return _proxy_comm("POST", "/cloud-burst/templates", json_body=request.get_json(silent=True) or {})
+    return _proxy_comm("GET", "/cloud-burst/templates")
+
+
+@app.route("/api/cloud-burst/templates/<tpl_id>", methods=["DELETE"])
+def api_delete_cloud_burst_template(tpl_id):
+    safe_id = urllib.parse.quote(tpl_id, safe="")
+    return _proxy_comm("DELETE", f"/cloud-burst/templates/{safe_id}")
+
+
+@app.route("/api/cloud-burst/bootstrap-script", methods=["POST"])
+def api_cloud_burst_bootstrap():
+    return _proxy_comm("POST", "/cloud-burst/bootstrap-script", json_body=request.get_json(silent=True) or {})
+
+
+@app.route("/api/cloud-burst/trigger", methods=["POST"])
+def api_cloud_burst_trigger():
+    return _proxy_comm("POST", "/cloud-burst/trigger", json_body=request.get_json(silent=True) or {}, timeout=185)
+
+
 @app.route("/api/ssm/params/value", methods=["GET"])
 def api_ssm_param_value_query():
     import urllib.parse

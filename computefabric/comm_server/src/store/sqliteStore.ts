@@ -80,13 +80,17 @@ function decryptSecret(stored: string, key: Buffer, legacyKey?: Buffer | null): 
 }
 
 export interface CloudNodeHooks {
-  provider?: 'none' | 'aws-ec2' | 'custom';
+  provider?: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'custom';
   instanceId?: string;
+  providerId?: string;
   region?: string;
   securityGroupId?: string;
   wsPort?: number;
   resolveCmd?: string;
   preConnectCmd?: string;
+  stopAction?: 'none' | 'stop-instance' | 'terminate-instance' | 'custom-stop';
+  stopCmd?: string;
+  idleShutdownMinutes?: number;
   lastHookRunAt?: number | null;
   lastHookResult?: string | null;
 }
@@ -270,6 +274,14 @@ export class SqliteStateStore {
         error_text TEXT,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (batch_id, shard_index)
+      );
+      CREATE TABLE IF NOT EXISTS cloud_burst_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        idle_shutdown_minutes INTEGER NOT NULL DEFAULT 15,
+        created_at INTEGER NOT NULL
       );
     `);
 
@@ -1356,6 +1368,85 @@ export class SqliteStateStore {
       createdAt: j.created_at,
       updatedAt: j.updated_at,
     }));
+  }
+
+  // ── Cloud GPU Burst Templates ────────────────────────────────────────────
+
+  upsertBurstTemplate(input: {
+    id?: string;
+    name: string;
+    provider: string;
+    config?: Record<string, any>;
+    idleShutdownMinutes?: number;
+  }) {
+    const id = (input.id && String(input.id).trim()) || `burst-${crypto.randomBytes(5).toString('hex')}`;
+    const now = Date.now();
+    const idleMin = Math.max(0, Math.min(1440, Number(input.idleShutdownMinutes ?? 15)));
+    this.db
+      .prepare(
+        `INSERT INTO cloud_burst_templates (id, name, provider, config_json, idle_shutdown_minutes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           provider = excluded.provider,
+           config_json = excluded.config_json,
+           idle_shutdown_minutes = excluded.idle_shutdown_minutes`
+      )
+      .run(
+        id,
+        String(input.name || id).trim(),
+        String(input.provider || 'aws-ec2').trim().toLowerCase(),
+        JSON.stringify(input.config || {}),
+        idleMin,
+        now
+      );
+    return this.getBurstTemplate(id)!;
+  }
+
+  getBurstTemplate(id: string) {
+    const r = this.db
+      .prepare('SELECT * FROM cloud_burst_templates WHERE id = ? OR name = ?')
+      .get(id, id) as any;
+    if (!r) return null;
+    return {
+      id: r.id,
+      name: r.name,
+      provider: r.provider,
+      config: (() => {
+        try {
+          return JSON.parse(r.config_json || '{}');
+        } catch {
+          return {};
+        }
+      })(),
+      idleShutdownMinutes: Number(r.idle_shutdown_minutes || 0),
+      createdAt: r.created_at,
+    };
+  }
+
+  listBurstTemplates() {
+    const rows = this.db
+      .prepare('SELECT * FROM cloud_burst_templates ORDER BY created_at DESC')
+      .all() as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      provider: r.provider,
+      config: (() => {
+        try {
+          return JSON.parse(r.config_json || '{}');
+        } catch {
+          return {};
+        }
+      })(),
+      idleShutdownMinutes: Number(r.idle_shutdown_minutes || 0),
+      createdAt: r.created_at,
+    }));
+  }
+
+  deleteBurstTemplate(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM cloud_burst_templates WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
   }
 
   close(): void {
