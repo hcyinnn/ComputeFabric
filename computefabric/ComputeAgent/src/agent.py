@@ -29,6 +29,7 @@ try:
         handle_patch_scan,
         handle_ssm_action,
         handle_ssm_run,
+        handle_torchrun_exec,
     )
 except ImportError:
     from cf_worker_runtime import WorkerComputeFabricRuntime
@@ -40,6 +41,7 @@ except ImportError:
         handle_patch_scan,
         handle_ssm_action,
         handle_ssm_run,
+        handle_torchrun_exec,
     )
 
 load_dotenv()
@@ -1351,7 +1353,7 @@ def _dispatch_incoming_message(ws, message):
                     pass
             return
 
-        if msg_type in ("patch_scan", "patch_apply", "ssm_run", "ssm_action"):
+        if msg_type in ("patch_scan", "patch_apply", "ssm_run", "ssm_action", "torchrun_exec"):
             req_id = data.get("requestId") or data.get("taskId")
             payload = data.get("payload") or {}
 
@@ -1381,6 +1383,8 @@ def _dispatch_incoming_message(ws, message):
                         res = handle_patch_apply(effective_payload, trigger_update_exit_cb=_trigger_hot_respawn)
                     elif msg_type == "ssm_run":
                         res = handle_ssm_run(payload)
+                    elif msg_type == "torchrun_exec":
+                        res = handle_torchrun_exec(payload)
                     else:
                         res = handle_ssm_action(payload, trigger_restart_cb=_trigger_hot_respawn, started_at=STARTED_AT)
                 except Exception as exc:

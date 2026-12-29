@@ -537,3 +537,105 @@ def handle_ssm_action(payload: dict, trigger_restart_cb=None, started_at: float 
         }
 
     return {"ok": False, "action": action, "error": f"Unknown SSM action: {action}"}
+
+
+def handle_torchrun_exec(payload: dict) -> dict:
+    """Execute a coordinated multi-node / multi-GPU PyTorch training job on this worker."""
+    t0 = time.perf_counter()
+    code = str(payload.get("code") or "")
+    if not code.strip():
+        return {"ok": False, "error": "code is required for torchrun_exec"}
+
+    master_addr = str(payload.get("masterAddr") or "127.0.0.1").strip()
+    master_port = int(payload.get("masterPort") or 29500)
+    nnodes = max(1, int(payload.get("nnodes") or 1))
+    node_rank = max(0, int(payload.get("nodeRank") or 0))
+    base_rank = max(0, int(payload.get("baseRank") or node_rank))
+    nproc = max(1, int(payload.get("nprocPerNode") or 1))
+    world_size = max(1, int(payload.get("worldSize") or (nnodes * nproc)))
+    timeout_sec = max(5, min(7200, int(payload.get("timeoutSec") or 600)))
+    extra_env = payload.get("env") if isinstance(payload.get("env"), dict) else {}
+
+    tmp_script = None
+    try:
+        fd, tmp_script = tempfile.mkstemp(prefix="cf_torchrun_", suffix=".py")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(code)
+
+        run_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("CF_CLUSTER_TOKEN", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY")
+        }
+        for k, v in extra_env.items():
+            key = str(k or "").strip()
+            if key and key.isidentifier() and not key.startswith("CF_CLUSTER"):
+                run_env[key] = str(v)
+        run_env.update(
+            {
+                "MASTER_ADDR": master_addr,
+                "MASTER_PORT": str(master_port),
+                "NNODES": str(nnodes),
+                "NODE_RANK": str(node_rank),
+                "NPROC_PER_NODE": str(nproc),
+                "WORLD_SIZE": str(world_size),
+                "RANK": str(base_rank),
+                "LOCAL_RANK": "0",
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+
+        if nproc > 1:
+            cmd = [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                f"--nnodes={nnodes}",
+                f"--node_rank={node_rank}",
+                f"--nproc_per_node={nproc}",
+                f"--master_addr={master_addr}",
+                f"--master_port={master_port}",
+                tmp_script,
+            ]
+        else:
+            cmd = [sys.executable, tmp_script]
+
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=run_env,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "exitCode": proc.returncode,
+            "masterAddr": master_addr,
+            "masterPort": master_port,
+            "nnodes": nnodes,
+            "nodeRank": node_rank,
+            "worldSize": world_size,
+            "stdout": (proc.stdout or "")[-16000:],
+            "stderr": (proc.stderr or "")[-8000:],
+            "durationMs": int((time.perf_counter() - t0) * 1000),
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "error": f"torchrun timed out after {timeout_sec}s",
+            "stdout": (exc.stdout or "")[-8000:] if isinstance(exc.stdout, str) else "",
+            "stderr": (exc.stderr or "")[-4000:] if isinstance(exc.stderr, str) else "",
+            "durationMs": int((time.perf_counter() - t0) * 1000),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "durationMs": int((time.perf_counter() - t0) * 1000),
+        }
+    finally:
+        if tmp_script and os.path.exists(tmp_script):
+            try:
+                os.remove(tmp_script)
+            except OSError:
+                pass

@@ -6,8 +6,10 @@ import path from 'path';
 import WebSocket from 'ws';
 import dotenv from 'dotenv';
 
+import fs from 'fs';
 import ITask from './schema/Task';
 import { CloudNodeHooks, CloudNodeRecord, SqliteStateStore } from './store/sqliteStore';
+import { LocalBlobStore } from './store/blobStore';
 import { buildAgentBundleTarGz, evaluateNodeCompliance, isValidPackageSpec } from './opsUtils';
 import {
   hasActiveHooks,
@@ -55,6 +57,9 @@ function safeTokenEquals(a?: string | null, b?: string | null): boolean {
 }
 
 const store = new SqliteStateStore(SQLITE_DB_PATH);
+const blobStore = new LocalBlobStore(
+  SQLITE_DB_PATH === ':memory:' ? path.join(process.cwd(), 'data') : path.dirname(SQLITE_DB_PATH)
+);
 const HEAD_ID = store.getOrCreateHeadId();
 if (String(process.env.CF_PERSIST_SESSION_VARS || 'false').trim().toLowerCase() !== 'true') {
   const cleared = store.clearEphemeralSessionState();
@@ -337,7 +342,7 @@ setInterval(() => {
 
 function dispatchOpsToNode(
   nodeId: string,
-  opType: 'patch_scan' | 'patch_apply' | 'ssm_run' | 'ssm_action',
+  opType: 'patch_scan' | 'patch_apply' | 'ssm_run' | 'ssm_action' | 'torchrun_exec',
   payload: any = {},
   timeoutMs = 120000
 ): Promise<any> {
@@ -2539,6 +2544,32 @@ function attachSocketHandlers(
                 broadcastToBrowsers({ type: 'experiments_updated', runId });
                 reply({ status: 'success', run: updated });
               }
+            } else if (action === 'blob_put') {
+              const b64 = String(rpcPayload.dataB64 || '');
+              if (!b64) {
+                reply({ error: 'dataB64 is required' }, 400);
+              } else {
+                const buf = Buffer.from(b64, 'base64');
+                const meta = blobStore.putBuffer(buf, {
+                  expectedSha256: rpcPayload.expectedSha256 ? String(rpcPayload.expectedSha256) : undefined,
+                  name: rpcPayload.name ? String(rpcPayload.name) : undefined,
+                  mimeType: rpcPayload.mimeType ? String(rpcPayload.mimeType) : undefined,
+                });
+                reply({ status: 'success', blob: meta });
+              }
+            } else if (action === 'blob_get') {
+              const sha = String(rpcPayload.sha256 || '').trim().toLowerCase();
+              const meta = blobStore.getMeta(sha);
+              if (!meta) {
+                reply({ error: 'Blob not found' }, 404);
+              } else {
+                const buf = blobStore.readBlobBuffer(sha, 16 * 1024 * 1024);
+                reply({
+                  status: 'success',
+                  blob: meta,
+                  dataB64: buf ? buf.toString('base64') : '',
+                });
+              }
             } else if (isCloudCaller && !allowCloudRpc) {
               reply(
                 {
@@ -3457,6 +3488,179 @@ app.post('/runs/:runId/artifacts', authMiddleware, (req: Request<{ runId: string
   });
   broadcastToBrowsers({ type: 'experiments_updated', runId });
   res.json({ status: 'success', artifact: art });
+});
+
+// ── Content-Addressed Blob / Artifact Store REST API ─────────────────────────
+app.get('/blobs', authMiddleware, (_req: Request, res: Response) => {
+  res.json({ status: 'success', ...blobStore.listBlobs() });
+});
+
+app.post('/blobs', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    const name = String(req.headers['x-cf-blob-name'] || req.query.name || '').trim() || undefined;
+    const expectedSha256 = String(req.headers['x-cf-sha256'] || req.query.sha256 || '').trim() || undefined;
+    if (ct.includes('application/json') && req.body && typeof req.body.dataB64 === 'string') {
+      const buf = Buffer.from(req.body.dataB64, 'base64');
+      const meta = blobStore.putBuffer(buf, {
+        expectedSha256: req.body.expectedSha256 || expectedSha256,
+        name: req.body.name || name,
+        mimeType: req.body.mimeType || 'application/octet-stream',
+      });
+      res.json({ status: 'success', blob: meta });
+      return;
+    }
+    const meta = await blobStore.putStream(req, {
+      expectedSha256,
+      name,
+      mimeType: ct || 'application/octet-stream',
+    });
+    res.json({ status: 'success', blob: meta });
+  } catch (err: any) {
+    res.status(400).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.put('/blobs/:sha256', authMiddleware, async (req: Request<{ sha256: string }>, res: Response) => {
+  try {
+    const expectedSha256 = String(req.params.sha256 || '').trim().toLowerCase();
+    if (!blobStore.isValidSha256(expectedSha256)) {
+      res.status(400).json({ status: 'error', error: 'Invalid SHA-256 hash in URL' });
+      return;
+    }
+    const meta = await blobStore.putStream(req, {
+      expectedSha256,
+      name: String(req.headers['x-cf-blob-name'] || req.query.name || expectedSha256),
+      mimeType: String(req.headers['content-type'] || 'application/octet-stream'),
+    });
+    res.json({ status: 'success', blob: meta });
+  } catch (err: any) {
+    res.status(400).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.get('/blobs/:sha256', authMiddleware, (req: Request<{ sha256: string }>, res: Response) => {
+  const sha = String(req.params.sha256 || '').trim().toLowerCase();
+  const s3Base = (process.env.CF_ARTIFACT_STORE_S3_URL || '').trim().replace(/\/$/, '');
+  const blobPath = blobStore.getBlobPath(sha);
+  if (!blobPath) {
+    if (s3Base && blobStore.isValidSha256(sha)) {
+      res.redirect(302, `${s3Base}/${sha}`);
+      return;
+    }
+    res.status(404).json({ status: 'error', error: 'Blob not found' });
+    return;
+  }
+  const meta = blobStore.getMeta(sha);
+  res.setHeader('Content-Type', meta?.mimeType || 'application/octet-stream');
+  res.setHeader('X-CF-SHA256', sha);
+  res.setHeader('ETag', `"${sha}"`);
+  fs.createReadStream(blobPath).pipe(res);
+});
+
+app.delete('/blobs/:sha256', authMiddleware, (req: Request<{ sha256: string }>, res: Response) => {
+  const sha = String(req.params.sha256 || '').trim().toLowerCase();
+  const deleted = blobStore.deleteBlob(sha);
+  if (!deleted) {
+    res.status(404).json({ status: 'error', error: 'Blob not found' });
+    return;
+  }
+  res.json({ status: 'success', deleted: sha });
+});
+
+// ── Multi-Node / Multi-GPU PyTorch Rendezvous Coordinator (cf.torchrun) ─────
+app.post('/orchestrate/torchrun', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const code = String(body.code || '').trim();
+    if (!code) {
+      res.status(400).json({ status: 'error', error: 'code is required for torchrun' });
+      return;
+    }
+    const target = String(body.target || '@all').trim();
+    const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : undefined;
+    const masterPort = Math.min(Math.max(Number(body.masterPort || 29500), 1024), 65535);
+    const timeoutSec = Math.min(Math.max(Number(body.timeoutSec || 600), 5), 7200);
+    const extraEnv = body.env && typeof body.env === 'object' ? body.env : {};
+
+    const targets = resolveTargetWorkers(target, nodeIds);
+    if (targets.length === 0) {
+      res.status(400).json({ status: 'error', error: 'No online workers match the selected torchrun target' });
+      return;
+    }
+
+    const rank0 = targets[0]!;
+    const rawIp = String(rank0.ip || '127.0.0.1').replace(/^::ffff:/, '');
+    const masterAddr =
+      String(body.masterAddr || '').trim() ||
+      (targets.length === 1 || rawIp === '::1' ? '127.0.0.1' : rawIp);
+    const nnodes = targets.length;
+    const reqNproc = body.nprocPerNode;
+
+    const perNodeNproc = targets.map((w) => {
+      if (typeof reqNproc === 'number' && reqNproc >= 1) return Math.trunc(reqNproc);
+      const gpuCount = Array.isArray(w.specs?.GPU) ? w.specs.GPU.length : 0;
+      return Math.max(1, gpuCount);
+    });
+    const worldSize = perNodeNproc.reduce((a, b) => a + b, 0);
+    const jobId = `torchrun-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+
+    const results = await Promise.all(
+      targets.map(async (worker, nodeRank) => {
+        const nproc = perNodeNproc[nodeRank] || 1;
+        const baseRank = perNodeNproc.slice(0, nodeRank).reduce((a, b) => a + b, 0);
+        try {
+          const out = await dispatchOpsToNode(
+            worker.nodeId,
+            'torchrun_exec',
+            {
+              jobId,
+              code,
+              masterAddr,
+              masterPort,
+              nnodes,
+              nodeRank,
+              baseRank,
+              nprocPerNode: nproc,
+              worldSize,
+              env: extraEnv,
+              timeoutSec,
+            },
+            (timeoutSec + 20) * 1000
+          );
+          return {
+            nodeId: worker.nodeId,
+            nodeName: worker.nodeName,
+            nodeRank,
+            nprocPerNode: nproc,
+            ...out,
+          };
+        } catch (err: any) {
+          return {
+            nodeId: worker.nodeId,
+            nodeName: worker.nodeName,
+            nodeRank,
+            nprocPerNode: nproc,
+            ok: false,
+            error: String(err?.message || err),
+          };
+        }
+      })
+    );
+
+    const allOk = results.every((r) => r.ok);
+    res.status(allOk ? 200 : 500).json({
+      status: allOk ? 'success' : 'error',
+      jobId,
+      masterAddr,
+      masterPort,
+      nnodes,
+      worldSize,
+      results,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
 });
 
 function startLanDiscoveryBeacon() {

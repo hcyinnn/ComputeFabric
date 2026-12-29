@@ -125,6 +125,9 @@ class ExperimentRun:
     def log_metrics(self, metrics: dict, step: int = 0):
         return self._runtime.log_metrics(metrics, step=step, run_id=self.run_id)
 
+    def log_artifact(self, path_or_bytes, name: str = None, mime_type: str = None):
+        return self._runtime.log_artifact(path_or_bytes, name=name, mime_type=mime_type, run_id=self.run_id)
+
     def end(self, status: str = "finished"):
         return self._runtime.end_run(status=status, run_id=self.run_id)
 
@@ -472,6 +475,199 @@ class ComputeFabricRuntime:
         resp = requests.get(f"{self.comm_server_url}/runs", headers=self._headers(), params=params, timeout=10)
         resp.raise_for_status()
         return resp.json().get("runs", [])
+
+    # ── Content-Addressed Blob / Artifact Store API ──────────────────────────
+
+    def put_blob(self, path_or_bytes, name: str = None, mime_type: str = None) -> dict:
+        """Upload a local file or bytes to the content-addressed Head blob store."""
+        import mimetypes
+
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            raw = bytes(path_or_bytes)
+            blob_name = name or "blob.bin"
+        else:
+            fpath = os.path.realpath(str(path_or_bytes))
+            with open(fpath, "rb") as fh:
+                raw = fh.read()
+            blob_name = name or os.path.basename(fpath)
+
+        sha = hashlib.sha256(raw).hexdigest()
+        ct = mime_type or mimetypes.guess_type(blob_name)[0] or "application/octet-stream"
+        headers = {
+            **self._headers(),
+            "Content-Type": ct,
+            "X-CF-Blob-Name": blob_name,
+            "X-CF-SHA256": sha,
+        }
+        resp = requests.put(
+            f"{self.comm_server_url}/blobs/{sha}",
+            headers=headers,
+            data=raw,
+            timeout=120,
+        )
+        resp.raise_for_status()
+        meta = resp.json().get("blob") or {"sha256": sha, "sizeBytes": len(raw), "name": blob_name, "mimeType": ct}
+        return {
+            "__cf_blob__": meta["sha256"],
+            "sha256": meta["sha256"],
+            "sizeBytes": meta.get("sizeBytes", len(raw)),
+            "name": meta.get("name", blob_name),
+            "mimeType": meta.get("mimeType", ct),
+        }
+
+    def get_blob(self, blob_ref, dest_path: str = None, as_bytes: bool = False):
+        """Download and SHA-256 verify a blob from the Head store (cached locally)."""
+        sha = blob_ref.get("__cf_blob__") or blob_ref.get("sha256") if isinstance(blob_ref, dict) else str(blob_ref)
+        sha = str(sha or "").strip().lower()
+        if len(sha) != 64:
+            raise ValueError(f"Invalid blob reference: {blob_ref!r}")
+
+        cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "computefabric", "blobs")
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, sha)
+
+        if not os.path.isfile(cache_path):
+            resp = requests.get(
+                f"{self.comm_server_url}/blobs/{sha}",
+                headers=self._headers(),
+                stream=True,
+                timeout=120,
+            )
+            resp.raise_for_status()
+            tmp_path = f"{cache_path}.{uuid.uuid4().hex[:6]}.tmp"
+            h = hashlib.sha256()
+            try:
+                with open(tmp_path, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            h.update(chunk)
+                            fh.write(chunk)
+                actual = h.hexdigest()
+                if actual != sha:
+                    raise RuntimeError(f"Blob integrity error (expected {sha[:12]}, got {actual[:12]})")
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
+
+        if as_bytes:
+            with open(cache_path, "rb") as fh:
+                return fh.read()
+        if dest_path:
+            import shutil as _shutil
+
+            os.makedirs(os.path.dirname(os.path.realpath(dest_path)), exist_ok=True)
+            _shutil.copy2(cache_path, dest_path)
+            return os.path.realpath(dest_path)
+        return cache_path
+
+    def log_artifact(self, path_or_bytes, name: str = None, mime_type: str = None, run_id: str = None) -> dict:
+        """Upload a file/bytes as a blob and attach it to an experiment run."""
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() first or pass run_id=...")
+        blob_ref = self.put_blob(path_or_bytes, name=name, mime_type=mime_type)
+        resp = requests.post(
+            f"{self.comm_server_url}/runs/{rid}/artifacts",
+            headers=self._headers(),
+            json={
+                "name": blob_ref["name"],
+                "blobId": blob_ref["sha256"],
+                "sizeBytes": blob_ref["sizeBytes"],
+                "sha256": blob_ref["sha256"],
+                "mimeType": blob_ref["mimeType"],
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return resp.json().get("artifact") or blob_ref
+
+    # ── Sharded Parquet / Data Partition Processing ──────────────────────────
+
+    def map_parquet(self, path_or_glob, fn, checkpoint_id: str = None, timeout: int = 300, fallback_local: bool = True):
+        """Distribute per-file Parquet/data processing across workers using content-addressed blobs."""
+        import glob as _glob
+
+        if isinstance(path_or_glob, (list, tuple)):
+            raw_items = list(path_or_glob)
+        else:
+            spec = str(path_or_glob)
+            if os.path.isdir(spec):
+                raw_items = sorted(_glob.glob(os.path.join(spec, "*.parquet")))
+            else:
+                raw_items = sorted(_glob.glob(spec))
+                if not raw_items and os.path.isfile(spec):
+                    raw_items = [spec]
+        if not raw_items:
+            raise FileNotFoundError(f"No Parquet/data files matched: {path_or_glob}")
+
+        shard_refs = []
+        for item in raw_items:
+            if isinstance(item, dict) and "__cf_blob__" in item:
+                shard_refs.append(item)
+            else:
+                shard_refs.append(self.put_blob(item))
+
+        def _run_parquet_shard(shard_ref):
+            local_file = cf.get_blob(shard_ref)
+            return fn(local_file)
+
+        return self.map(
+            _run_parquet_shard,
+            shard_refs,
+            chunk_size=1,
+            timeout=timeout,
+            fallback_local=fallback_local,
+            checkpoint_id=checkpoint_id,
+        )
+
+    # ── Multi-Node / Multi-GPU PyTorch Coordinator ───────────────────────────
+
+    def torchrun(
+        self,
+        code_or_fn,
+        nodes: str = "@all",
+        node_ids=None,
+        nproc_per_node=1,
+        master_port: int = 29500,
+        master_addr: str = "",
+        env: dict = None,
+        timeout: int = 600,
+    ) -> dict:
+        """Coordinate a multi-node / multi-GPU PyTorch training script across cluster workers."""
+        if callable(code_or_fn):
+            src, fn_name = _extract_callable_source(code_or_fn)
+            if not src or not fn_name:
+                raise ValueError("Could not extract source from callable; pass a Python script string instead.")
+            code = f"{src}\n\nif __name__ == '__main__':\n    {fn_name}()\n"
+        else:
+            code = str(code_or_fn)
+
+        resp = requests.post(
+            f"{self.comm_server_url}/orchestrate/torchrun",
+            headers=self._headers(),
+            json={
+                "code": code,
+                "target": str(nodes or "@all"),
+                "nodeIds": list(node_ids) if node_ids else None,
+                "nprocPerNode": nproc_per_node,
+                "masterPort": int(master_port),
+                "masterAddr": str(master_addr or ""),
+                "env": env or {},
+                "timeoutSec": int(timeout),
+            },
+            timeout=int(timeout) + 30,
+        )
+        data = resp.json()
+        for r in data.get("results") or []:
+            if r.get("stdout"):
+                print(f"[rank {r.get('nodeRank')} @ {r.get('nodeName')}]\n{r['stdout']}", end="", flush=True)
+            if r.get("stderr"):
+                print(f"[rank {r.get('nodeRank')} stderr @ {r.get('nodeName')}]\n{r['stderr']}", end="", flush=True)
+        if resp.status_code >= 400 or data.get("status") != "success":
+            raise RuntimeError(data.get("error") or f"torchrun failed: {data}")
+        return data
 
     def get_param(self, name: str, default=None):
         """Fetch a Systems Manager parameter (decrypts secrets transparently on Head)."""

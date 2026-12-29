@@ -319,3 +319,65 @@ class WorkerComputeFabricRuntime:
         if rid == self._active_run_id:
             self._active_run_id = None
         return res
+
+    def put_blob(self, path_or_bytes, name: str = None, mime_type: str = None) -> dict:
+        """Upload bytes or a local file to the Head content-addressed blob store over RPC."""
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            raw = bytes(path_or_bytes)
+            blob_name = name or "blob.bin"
+        else:
+            fpath = os.path.realpath(str(path_or_bytes))
+            with open(fpath, "rb") as fh:
+                raw = fh.read()
+            blob_name = name or os.path.basename(fpath)
+        sha = hashlib.sha256(raw).hexdigest()
+        resp = self._rpc_call(
+            "blob_put",
+            {
+                "dataB64": base64.b64encode(raw).decode("ascii"),
+                "expectedSha256": sha,
+                "name": blob_name,
+                "mimeType": mime_type or "application/octet-stream",
+            },
+            timeout=60,
+        )
+        meta = resp.get("blob") or {"sha256": sha, "sizeBytes": len(raw), "name": blob_name}
+        return {
+            "__cf_blob__": meta["sha256"],
+            "sha256": meta["sha256"],
+            "sizeBytes": meta.get("sizeBytes", len(raw)),
+            "name": meta.get("name", blob_name),
+        }
+
+    def get_blob(self, blob_ref, dest_path: str = None, as_bytes: bool = False):
+        """Fetch and SHA-256 verify a blob from Head (cached on local disk)."""
+        sha = blob_ref.get("__cf_blob__") or blob_ref.get("sha256") if isinstance(blob_ref, dict) else str(blob_ref)
+        sha = str(sha or "").strip().lower()
+        if len(sha) != 64:
+            raise ValueError(f"Invalid blob reference: {blob_ref!r}")
+
+        cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "computefabric", "blobs")
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_path = os.path.join(cache_dir, sha)
+
+        if not os.path.isfile(cache_path):
+            resp = self._rpc_call("blob_get", {"sha256": sha}, timeout=60)
+            raw = base64.b64decode(str(resp.get("dataB64") or "").encode("ascii"))
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != sha:
+                raise RuntimeError(f"Blob integrity error (expected {sha[:12]}, got {actual[:12]})")
+            tmp_path = f"{cache_path}.{uuid.uuid4().hex[:6]}.tmp"
+            with open(tmp_path, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp_path, cache_path)
+
+        if as_bytes:
+            with open(cache_path, "rb") as fh:
+                return fh.read()
+        if dest_path:
+            import shutil as _shutil
+
+            os.makedirs(os.path.dirname(os.path.realpath(dest_path)), exist_ok=True)
+            _shutil.copy2(cache_path, dest_path)
+            return os.path.realpath(dest_path)
+        return cache_path

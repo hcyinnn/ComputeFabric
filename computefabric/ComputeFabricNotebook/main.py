@@ -1731,6 +1731,29 @@ def api_batch_detail(batch_id):
     return _proxy_comm("GET", f"/batches/{safe_id}")
 
 
+@app.route("/api/blobs", methods=["GET"])
+def api_blobs_list():
+    return _proxy_comm("GET", "/blobs")
+
+
+@app.route("/api/blobs/<sha256>", methods=["GET", "DELETE"])
+def api_blob_item(sha256):
+    safe_sha = urllib.parse.quote(sha256, safe="")
+    if request.method == "DELETE":
+        return _proxy_comm("DELETE", f"/blobs/{safe_sha}")
+    try:
+        resp = requests.get(f"{COMM_SERVER_URL}/blobs/{safe_sha}", headers=_comm_headers(), timeout=60)
+        ct = resp.headers.get("Content-Type", "application/octet-stream")
+        return Response(resp.content, status=resp.status_code, content_type=ct)
+    except Exception as e:
+        return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
+
+
+@app.route("/api/orchestrate/torchrun", methods=["POST"])
+def api_orchestrate_torchrun():
+    return _proxy_comm("POST", "/orchestrate/torchrun", json_body=request.get_json(silent=True) or {}, timeout=630)
+
+
 @app.route("/api/ssm/params/value", methods=["GET"])
 def api_ssm_param_value_query():
     import urllib.parse
