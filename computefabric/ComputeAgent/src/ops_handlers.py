@@ -397,9 +397,10 @@ def handle_ssm_run(payload: dict) -> dict:
         "timeout": timeout_sec,
         "env": {**os.environ, "PYTHONUNBUFFERED": "1"},
     }
-    # Strip sensitive Head cluster token from child shell environment
+    # Strip sensitive Head/internal tokens from child shell environment
     child_env = os.environ.copy()
-    child_env.pop("CF_CLUSTER_TOKEN", None)
+    for secret_key in ("CF_CLUSTER_TOKEN", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY", "CF_LOCAL_RPC_SECRET"):
+        child_env.pop(secret_key, None)
     popen_kwargs["env"] = child_env
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -565,11 +566,15 @@ def handle_torchrun_exec(payload: dict) -> dict:
         run_env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CF_CLUSTER_TOKEN", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY")
+            if k not in ("CF_CLUSTER_TOKEN", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY", "CF_LOCAL_RPC_SECRET")
         }
         for k, v in extra_env.items():
             key = str(k or "").strip()
-            if key and key.isidentifier() and not key.startswith("CF_CLUSTER"):
+            if (
+                key
+                and key.isidentifier()
+                and not key.startswith(("CF_CLUSTER", "CF_LOCAL_RPC", "CF_NOTEBOOK_TOKEN", "CF_PARAM_KEY"))
+            ):
                 run_env[key] = str(v)
         run_env.update(
             {
@@ -600,13 +605,16 @@ def handle_torchrun_exec(payload: dict) -> dict:
         else:
             cmd = [sys.executable, tmp_script]
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            env=run_env,
-        )
+        run_kwargs = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout_sec,
+            "env": run_env,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        proc = subprocess.run(cmd, **run_kwargs)
         return {
             "ok": proc.returncode == 0,
             "exitCode": proc.returncode,
