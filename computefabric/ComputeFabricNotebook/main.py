@@ -210,6 +210,14 @@ def _serialize(val):
     return {"__cf_type__": "repr", "__cf_data__": repr(val)}
 
 
+def _is_blocked_cloudpickle_envelope(val) -> bool:
+    return (
+        isinstance(val, dict)
+        and val.get("__cf_type__") == "cloudpickle"
+        and os.getenv("CF_ALLOW_UNSAFE_PICKLE", "false").strip().lower() != "true"
+    )
+
+
 def _deserialize(val):
     """Reconstruct a Python object from a typed envelope sent by workers."""
     if not isinstance(val, dict) or "__cf_type__" not in val:
@@ -510,6 +518,7 @@ class StreamingCapture:
 ws_client = None
 _ws_send_lock = threading.Lock()
 _last_local_reset_ts = 0.0
+_notebook_ws_registered_once = False
 
 
 def _ws_send_json(ws, payload: dict) -> bool:
@@ -551,6 +560,12 @@ def start_ws_client():
                             for k, v in vars_data.items():
                                 if not _is_safe_var_name(k):
                                     continue
+                                if _is_blocked_cloudpickle_envelope(v):
+                                    print(
+                                        f"[Security] Skipped untrusted cloudpickle variable '{k}' (set CF_ALLOW_UNSAFE_PICKLE=true to allow)",
+                                        flush=True,
+                                    )
+                                    continue
                                 try:
                                     kernel_globals[k] = _deserialize(v)
                                 except Exception:
@@ -562,6 +577,9 @@ def start_ws_client():
                     pass
 
             def on_open(ws):
+                global _notebook_ws_registered_once
+                is_fresh = not _notebook_ws_registered_once
+                _notebook_ws_registered_once = True
                 _ws_send_json(
                     ws,
                     {
@@ -569,6 +587,7 @@ def start_ws_client():
                         "nodeId": "notebook-engine",
                         "nodeName": "Head Notebook",
                         "role": "notebook",
+                        "freshSession": is_fresh,
                         "token": CLUSTER_TOKEN,
                     },
                 )
@@ -695,12 +714,41 @@ def _is_allowed_host(host_header: str) -> bool:
     return False
 
 
+def _normalize_host_port(host_or_netloc: str, scheme: str):
+    """Parse (hostname, effective_port) with default HTTP/HTTPS port normalization."""
+    raw = (host_or_netloc or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(f"{scheme}://{raw}")
+    if not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return parsed.hostname.lower(), port
+
+
 def _is_same_origin(origin_header: str, request_host: str) -> bool:
-    if not origin_header or origin_header.lower() == "null":
+    if not origin_header or origin_header.strip().lower() == "null":
         return False
     try:
-        parsed = urllib.parse.urlparse(origin_header)
-        return parsed.scheme in ("http", "https") and parsed.netloc.lower() == (request_host or "").lower()
+        parsed = urllib.parse.urlparse(origin_header.strip())
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        origin_hp = _normalize_host_port(parsed.netloc, scheme)
+        host_hp = _normalize_host_port(request_host, scheme)
+        if origin_hp is None or host_hp is None:
+            return False
+        if origin_hp[1] != host_hp[1]:
+            return False
+        if origin_hp[0] == host_hp[0]:
+            return True
+        loopback = {"127.0.0.1", "localhost", "::1"}
+        return origin_hp[0] in loopback and host_hp[0] in loopback
     except Exception:
         return False
 
@@ -1003,7 +1051,7 @@ def execute_code(node_id="current"):
             if isinstance(updated_vars, dict):
                 sess = kernel_manager.get_or_create(session_id)
                 for k, v in updated_vars.items():
-                    if not _is_safe_var_name(k):
+                    if not _is_safe_var_name(k) or _is_blocked_cloudpickle_envelope(v):
                         continue
                     try:
                         sess.user_ns[k] = _deserialize(v)
@@ -1064,11 +1112,12 @@ def execute_parallel():
                 res_item = batch_results[r_idx] if r_idx < len(batch_results) else {"error": "Missing result"}
                 updated_vars = res_item.pop("updatedVars", None)
                 if isinstance(updated_vars, dict):
+                    sess = kernel_manager.get_or_create(session_id)
                     for k, v in updated_vars.items():
-                        if not _is_safe_var_name(k):
+                        if not _is_safe_var_name(k) or _is_blocked_cloudpickle_envelope(v):
                             continue
                         try:
-                            kernel_globals[k] = _deserialize(v)
+                            sess.user_ns[k] = _deserialize(v)
                         except Exception:
                             pass
                 results[orig_idx] = {**res_item, "cellId": cell_specs[orig_idx].get("cellId")}
@@ -1609,6 +1658,77 @@ def api_ssm_params():
             return jsonify({"status": "error", "error": "name query parameter is required"}), 400
         return _proxy_comm("DELETE", f"/ssm/params/{urllib.parse.quote(name, safe='')}")
     return _proxy_comm("GET", "/ssm/params")
+
+
+# ── Experiment Tracking & Batch Checkpoint Proxy Endpoints ──────────────────
+
+
+@app.route("/api/experiments", methods=["GET", "POST"])
+def api_experiments():
+    if request.method == "POST":
+        return _proxy_comm("POST", "/experiments", json_body=request.get_json(silent=True) or {})
+    return _proxy_comm("GET", "/experiments")
+
+
+@app.route("/api/experiments/<exp_id>/runs", methods=["GET", "POST"])
+def api_experiment_runs(exp_id):
+    safe_id = urllib.parse.quote(exp_id, safe="")
+    if request.method == "POST":
+        return _proxy_comm("POST", f"/experiments/{safe_id}/runs", json_body=request.get_json(silent=True) or {})
+    limit = request.args.get("limit", "100")
+    return _proxy_comm("GET", f"/experiments/{safe_id}/runs", params={"limit": limit})
+
+
+@app.route("/api/experiments/<exp_id>/export", methods=["GET"])
+def api_experiment_export(exp_id):
+    safe_id = urllib.parse.quote(exp_id, safe="")
+    fmt = request.args.get("format", "mlflow_json")
+    try:
+        resp = requests.get(
+            f"{COMM_SERVER_URL}/experiments/{safe_id}/export",
+            headers=_comm_headers(),
+            params={"format": fmt},
+            timeout=20,
+        )
+        ct = resp.headers.get("Content-Type", "application/json")
+        return Response(resp.content, status=resp.status_code, content_type=ct)
+    except Exception as e:
+        return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
+
+
+@app.route("/api/runs", methods=["GET"])
+def api_runs_list():
+    params = {"limit": request.args.get("limit", "100")}
+    if request.args.get("experiment"):
+        params["experiment"] = request.args.get("experiment")
+    return _proxy_comm("GET", "/runs", params=params)
+
+
+@app.route("/api/runs/<run_id>", methods=["GET", "PATCH", "DELETE"])
+def api_run_detail(run_id):
+    safe_id = urllib.parse.quote(run_id, safe="")
+    if request.method == "PATCH":
+        return _proxy_comm("PATCH", f"/runs/{safe_id}", json_body=request.get_json(silent=True) or {})
+    if request.method == "DELETE":
+        return _proxy_comm("DELETE", f"/runs/{safe_id}")
+    return _proxy_comm("GET", f"/runs/{safe_id}")
+
+
+@app.route("/api/runs/<run_id>/metrics", methods=["POST"])
+def api_run_metrics(run_id):
+    safe_id = urllib.parse.quote(run_id, safe="")
+    return _proxy_comm("POST", f"/runs/{safe_id}/metrics", json_body=request.get_json(silent=True) or {})
+
+
+@app.route("/api/batches", methods=["GET"])
+def api_batches_list():
+    return _proxy_comm("GET", "/batches", params={"limit": request.args.get("limit", "25")})
+
+
+@app.route("/api/batches/<batch_id>", methods=["GET"])
+def api_batch_detail(batch_id):
+    safe_id = urllib.parse.quote(batch_id, safe="")
+    return _proxy_comm("GET", f"/batches/{safe_id}")
 
 
 @app.route("/api/ssm/params/value", methods=["GET"])

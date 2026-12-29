@@ -212,6 +212,65 @@ export class SqliteStateStore {
         created_at INTEGER NOT NULL,
         finished_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS experiments (
+        id TEXT PRIMARY KEY,
+        name TEXT UNIQUE NOT NULL,
+        description TEXT DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS experiment_runs (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        node_id TEXT DEFAULT 'head',
+        params_json TEXT DEFAULT '{}',
+        tags_json TEXT DEFAULT '{}',
+        notebook_path TEXT DEFAULT '',
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS run_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        step INTEGER NOT NULL DEFAULT 0,
+        value REAL NOT NULL,
+        ts INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_run_metrics_run_key ON run_metrics(run_id, key, step);
+      CREATE TABLE IF NOT EXISTS run_artifacts (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        blob_id TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT DEFAULT '',
+        mime_type TEXT DEFAULT 'application/octet-stream',
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS batch_jobs (
+        batch_id TEXT PRIMARY KEY,
+        total_items INTEGER NOT NULL,
+        completed_items INTEGER NOT NULL DEFAULT 0,
+        failed_items INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS batch_shards (
+        batch_id TEXT NOT NULL,
+        shard_index INTEGER NOT NULL,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        assigned_node_id TEXT DEFAULT '',
+        node_name TEXT DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 1,
+        result_json TEXT,
+        error_text TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (batch_id, shard_index)
+      );
     `);
 
     // Safe schema migration for existing databases missing cloud_nodes.hooks_json
@@ -301,6 +360,28 @@ export class SqliteStateStore {
 
   clearVars(): void {
     this.db.exec('DELETE FROM globals;');
+  }
+
+  clearEphemeralSessionState(): { clearedVars: number; clearedImports: number } {
+    const varsRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM globals').get() as { cnt?: number } | undefined;
+    const impRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM global_imports').get() as { cnt?: number } | undefined;
+    const clearedVars = Number(varsRow?.cnt || 0);
+    const clearedImports = Number(impRow?.cnt || 0);
+    if (clearedVars > 0) {
+      this.db.exec('DELETE FROM globals;');
+    }
+    if (clearedImports > 0) {
+      this.db.exec('DELETE FROM global_imports;');
+    }
+    if (clearedVars > 0 || clearedImports > 0) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        this.db.exec('VACUUM;');
+      } catch {
+        // Best-effort compaction; ignore if locked or in-memory
+      }
+    }
+    return { clearedVars, clearedImports };
   }
 
   addImports(statements: string[]): void {
@@ -860,6 +941,421 @@ export class SqliteStateStore {
       createdAt: r.created_at,
       finishedAt: r.finished_at,
     };
+  }
+
+  // ── Experiment Tracking (Local-First MLflow-Compatible Store) ────────────
+
+  getOrCreateExperiment(name: string, description = ''): {
+    id: string;
+    name: string;
+    description: string;
+    createdAt: number;
+  } {
+    const cleanName = String(name || 'default').trim() || 'default';
+    const existing = this.db
+      .prepare('SELECT id, name, description, created_at FROM experiments WHERE name = ?')
+      .get(cleanName) as any;
+    if (existing) {
+      return {
+        id: existing.id,
+        name: existing.name,
+        description: existing.description || '',
+        createdAt: existing.created_at,
+      };
+    }
+    const id = `exp-${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    this.db
+      .prepare('INSERT INTO experiments (id, name, description, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, cleanName, String(description || ''), now);
+    return { id, name: cleanName, description: String(description || ''), createdAt: now };
+  }
+
+  getExperimentByIdOrName(idOrName: string) {
+    const q = String(idOrName || '').trim();
+    if (!q) return null;
+    const row = this.db
+      .prepare('SELECT id, name, description, created_at FROM experiments WHERE id = ? OR name = ?')
+      .get(q, q) as any;
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description || '',
+      createdAt: row.created_at,
+    };
+  }
+
+  listExperiments(): Array<{
+    id: string;
+    name: string;
+    description: string;
+    createdAt: number;
+    runCount: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.id, e.name, e.description, e.created_at,
+                (SELECT COUNT(*) FROM experiment_runs r WHERE r.experiment_id = e.id) AS run_count
+         FROM experiments e
+         ORDER BY e.created_at DESC`
+      )
+      .all() as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      createdAt: r.created_at,
+      runCount: Number(r.run_count || 0),
+    }));
+  }
+
+  createExperimentRun(input: {
+    experimentName?: string;
+    experimentId?: string;
+    name?: string;
+    nodeId?: string;
+    params?: Record<string, any>;
+    tags?: Record<string, any>;
+    notebookPath?: string;
+  }) {
+    const exp = input.experimentId
+      ? this.getExperimentByIdOrName(input.experimentId) || this.getOrCreateExperiment(input.experimentName || 'default')
+      : this.getOrCreateExperiment(input.experimentName || 'default');
+    const id = `run-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const now = Date.now();
+    const runName = String(input.name || id).trim() || id;
+    this.db
+      .prepare(
+        `INSERT INTO experiment_runs
+         (id, experiment_id, name, status, node_id, params_json, tags_json, notebook_path, started_at, finished_at)
+         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, NULL)`
+      )
+      .run(
+        id,
+        exp.id,
+        runName,
+        String(input.nodeId || 'head'),
+        JSON.stringify(input.params || {}),
+        JSON.stringify(input.tags || {}),
+        String(input.notebookPath || ''),
+        now
+      );
+    return this.getExperimentRun(id)!;
+  }
+
+  updateExperimentRun(
+    runId: string,
+    patch: {
+      status?: string;
+      name?: string;
+      params?: Record<string, any>;
+      tags?: Record<string, any>;
+      finishedAt?: number | null;
+    }
+  ) {
+    const existing = this.getExperimentRun(runId);
+    if (!existing) return null;
+    const nextStatus = patch.status !== undefined ? String(patch.status) : existing.status;
+    const nextName = patch.name !== undefined ? String(patch.name) : existing.name;
+    const nextParams = patch.params ? { ...existing.params, ...patch.params } : existing.params;
+    const nextTags = patch.tags ? { ...existing.tags, ...patch.tags } : existing.tags;
+    const nextFinished =
+      patch.finishedAt !== undefined
+        ? patch.finishedAt
+        : ['finished', 'failed', 'killed'].includes(nextStatus) && !existing.finishedAt
+          ? Date.now()
+          : existing.finishedAt;
+    this.db
+      .prepare(
+        `UPDATE experiment_runs
+         SET status = ?, name = ?, params_json = ?, tags_json = ?, finished_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextStatus,
+        nextName,
+        JSON.stringify(nextParams),
+        JSON.stringify(nextTags),
+        nextFinished ?? null,
+        runId
+      );
+    return this.getExperimentRun(runId);
+  }
+
+  logRunMetrics(
+    runId: string,
+    metrics: Array<{ key: string; value: number; step?: number; ts?: number }>
+  ): number {
+    if (!Array.isArray(metrics) || metrics.length === 0) return 0;
+    const stmt = this.db.prepare(
+      'INSERT INTO run_metrics (run_id, key, step, value, ts) VALUES (?, ?, ?, ?, ?)'
+    );
+    const now = Date.now();
+    let count = 0;
+    for (const m of metrics) {
+      const k = String(m.key || '').trim();
+      const v = Number(m.value);
+      if (!k || !Number.isFinite(v)) continue;
+      stmt.run(runId, k, Math.trunc(Number(m.step ?? 0)), v, Number(m.ts || now));
+      count++;
+    }
+    return count;
+  }
+
+  getRunMetrics(runId: string): Record<string, Array<{ step: number; value: number; ts: number }>> {
+    const rows = this.db
+      .prepare('SELECT key, step, value, ts FROM run_metrics WHERE run_id = ? ORDER BY step ASC, id ASC')
+      .all(runId) as Array<any>;
+    const out: Record<string, Array<{ step: number; value: number; ts: number }>> = {};
+    for (const r of rows) {
+      if (!out[r.key]) out[r.key] = [];
+      out[r.key]!.push({ step: Number(r.step), value: Number(r.value), ts: Number(r.ts) });
+    }
+    return out;
+  }
+
+  addRunArtifact(input: {
+    runId: string;
+    name: string;
+    blobId: string;
+    sizeBytes?: number;
+    sha256?: string;
+    mimeType?: string;
+  }) {
+    const id = `art-${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO run_artifacts (id, run_id, name, blob_id, size_bytes, sha256, mime_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.runId,
+        String(input.name || 'artifact'),
+        String(input.blobId || ''),
+        Number(input.sizeBytes || 0),
+        String(input.sha256 || ''),
+        String(input.mimeType || 'application/octet-stream'),
+        now
+      );
+    return {
+      id,
+      runId: input.runId,
+      name: String(input.name || 'artifact'),
+      blobId: String(input.blobId || ''),
+      sizeBytes: Number(input.sizeBytes || 0),
+      sha256: String(input.sha256 || ''),
+      mimeType: String(input.mimeType || 'application/octet-stream'),
+      createdAt: now,
+    };
+  }
+
+  getRunArtifacts(runId: string) {
+    const rows = this.db
+      .prepare('SELECT * FROM run_artifacts WHERE run_id = ? ORDER BY created_at DESC')
+      .all(runId) as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      name: r.name,
+      blobId: r.blob_id,
+      sizeBytes: Number(r.size_bytes || 0),
+      sha256: r.sha256 || '',
+      mimeType: r.mime_type || 'application/octet-stream',
+      createdAt: r.created_at,
+    }));
+  }
+
+  getExperimentRun(runId: string) {
+    const r = this.db
+      .prepare(
+        `SELECT r.*, e.name AS experiment_name
+         FROM experiment_runs r
+         LEFT JOIN experiments e ON e.id = r.experiment_id
+         WHERE r.id = ?`
+      )
+      .get(runId) as any;
+    if (!r) return null;
+    const history = this.getRunMetrics(runId);
+    const latestMetrics: Record<string, number> = {};
+    for (const [k, pts] of Object.entries(history)) {
+      if (pts.length > 0) latestMetrics[k] = pts[pts.length - 1]!.value;
+    }
+    return {
+      id: r.id,
+      experimentId: r.experiment_id,
+      experimentName: r.experiment_name || 'default',
+      name: r.name,
+      status: r.status,
+      nodeId: r.node_id || 'head',
+      params: (() => {
+        try {
+          return JSON.parse(r.params_json || '{}');
+        } catch {
+          return {};
+        }
+      })(),
+      tags: (() => {
+        try {
+          return JSON.parse(r.tags_json || '{}');
+        } catch {
+          return {};
+        }
+      })(),
+      notebookPath: r.notebook_path || '',
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+      metrics: latestMetrics,
+      metricHistory: history,
+      artifacts: this.getRunArtifacts(runId),
+    };
+  }
+
+  listExperimentRuns(experimentIdOrName?: string, limit = 100) {
+    let rows: Array<any>;
+    if (experimentIdOrName) {
+      const exp = this.getExperimentByIdOrName(experimentIdOrName);
+      if (!exp) return [];
+      rows = this.db
+        .prepare('SELECT id FROM experiment_runs WHERE experiment_id = ? ORDER BY started_at DESC LIMIT ?')
+        .all(exp.id, limit) as Array<any>;
+    } else {
+      rows = this.db
+        .prepare('SELECT id FROM experiment_runs ORDER BY started_at DESC LIMIT ?')
+        .all(limit) as Array<any>;
+    }
+    return rows.map((r) => this.getExperimentRun(r.id)).filter(Boolean) as Array<NonNullable<ReturnType<SqliteStateStore['getExperimentRun']>>>;
+  }
+
+  deleteExperimentRun(runId: string): boolean {
+    this.db.prepare('DELETE FROM run_metrics WHERE run_id = ?').run(runId);
+    this.db.prepare('DELETE FROM run_artifacts WHERE run_id = ?').run(runId);
+    const res = this.db.prepare('DELETE FROM experiment_runs WHERE id = ?').run(runId);
+    return Number(res.changes) > 0;
+  }
+
+  // ── Fault-Tolerant Batch Job Checkpoints (cf.map resume) ─────────────────
+
+  upsertBatchJob(input: {
+    batchId: string;
+    totalItems: number;
+    completedItems: number;
+    failedItems: number;
+    status: string;
+  }): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO batch_jobs (batch_id, total_items, completed_items, failed_items, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(batch_id) DO UPDATE SET
+           total_items = excluded.total_items,
+           completed_items = excluded.completed_items,
+           failed_items = excluded.failed_items,
+           status = excluded.status,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.batchId,
+        input.totalItems,
+        input.completedItems,
+        input.failedItems,
+        input.status,
+        now,
+        now
+      );
+  }
+
+  saveBatchShard(input: {
+    batchId: string;
+    shardIndex: number;
+    taskId: string;
+    status: string;
+    assignedNodeId?: string;
+    nodeName?: string;
+    attempts?: number;
+    result?: any;
+    errorText?: string | null;
+  }): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO batch_shards
+         (batch_id, shard_index, task_id, status, assigned_node_id, node_name, attempts, result_json, error_text, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(batch_id, shard_index) DO UPDATE SET
+           task_id = excluded.task_id,
+           status = excluded.status,
+           assigned_node_id = excluded.assigned_node_id,
+           node_name = excluded.node_name,
+           attempts = excluded.attempts,
+           result_json = excluded.result_json,
+           error_text = excluded.error_text,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.batchId,
+        input.shardIndex,
+        input.taskId,
+        input.status,
+        input.assignedNodeId || '',
+        input.nodeName || '',
+        input.attempts ?? 1,
+        input.result !== undefined ? JSON.stringify(input.result) : null,
+        input.errorText ?? null,
+        now
+      );
+  }
+
+  getBatchJob(batchId: string) {
+    const job = this.db.prepare('SELECT * FROM batch_jobs WHERE batch_id = ?').get(batchId) as any;
+    if (!job) return null;
+    const shardRows = this.db
+      .prepare('SELECT * FROM batch_shards WHERE batch_id = ? ORDER BY shard_index ASC')
+      .all(batchId) as Array<any>;
+    return {
+      batchId: job.batch_id,
+      totalItems: Number(job.total_items),
+      completedItems: Number(job.completed_items),
+      failedItems: Number(job.failed_items),
+      status: job.status,
+      createdAt: job.created_at,
+      updatedAt: job.updated_at,
+      shards: shardRows.map((s) => ({
+        shardIndex: Number(s.shard_index),
+        taskId: s.task_id,
+        status: s.status,
+        assignedNodeId: s.assigned_node_id || '',
+        nodeName: s.node_name || '',
+        attempts: Number(s.attempts || 1),
+        result: (() => {
+          try {
+            return s.result_json ? JSON.parse(s.result_json) : null;
+          } catch {
+            return null;
+          }
+        })(),
+        errorText: s.error_text || null,
+        updatedAt: s.updated_at,
+      })),
+    };
+  }
+
+  listBatchJobs(limit = 25) {
+    const rows = this.db
+      .prepare('SELECT * FROM batch_jobs ORDER BY updated_at DESC LIMIT ?')
+      .all(limit) as Array<any>;
+    return rows.map((j) => ({
+      batchId: j.batch_id,
+      totalItems: Number(j.total_items),
+      completedItems: Number(j.completed_items),
+      failedItems: Number(j.failed_items),
+      status: j.status,
+      createdAt: j.created_at,
+      updatedAt: j.updated_at,
+    }));
   }
 
   close(): void {

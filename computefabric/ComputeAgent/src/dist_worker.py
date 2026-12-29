@@ -1,14 +1,44 @@
 import base64
+import builtins
 import contextlib
 import hashlib
 import hmac
 import io
+import json
 import math
 import os
 import sys
 import traceback
+import urllib.request
 
 import cloudpickle
+
+
+def _make_subprocess_cf_runtime():
+    """Create a WorkerComputeFabricRuntime bridged through the parent worker's loopback RPC."""
+    secret = (os.getenv("CF_LOCAL_RPC_SECRET") or "").strip()
+    port = (os.getenv("CF_LOCAL_RPC_PORT") or os.getenv("PORT") or "5000").strip()
+    if not secret:
+        return None
+    try:
+        from cf_worker_runtime import WorkerComputeFabricRuntime
+    except Exception:
+        return None
+
+    def _bridge_rpc(action: str, payload: dict, timeout: float = 30):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/_internal/cf_rpc",
+            data=json.dumps({"action": action, "payload": payload, "timeout": timeout}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CF-Local-RPC": secret},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout + 5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("status") != "ok":
+            raise RuntimeError(data.get("error") or "Worker RPC bridge error")
+        return data.get("body") or {}
+
+    return WorkerComputeFabricRuntime(_bridge_rpc)
 
 
 def _encode_json_safe(val):
@@ -85,8 +115,13 @@ def run_distributed_callable(
     error_msg = None
 
     try:
+        sub_cf = _make_subprocess_cf_runtime()
+        if sub_cf is not None:
+            setattr(builtins, "cf", sub_cf)
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
             fn = _load_callable(fn_b64, fn_source=fn_source, fn_name=fn_name, py_version=py_version)
+            if sub_cf is not None and hasattr(fn, "__globals__") and isinstance(fn.__globals__, dict):
+                fn.__globals__.setdefault("cf", sub_cf)
             if mode == "map_chunk":
                 items = cloudpickle.loads(base64.b64decode(items_b64.encode("ascii")))
                 res = [fn(item) for item in items]

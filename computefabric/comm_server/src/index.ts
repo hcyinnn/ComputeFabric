@@ -56,6 +56,14 @@ function safeTokenEquals(a?: string | null, b?: string | null): boolean {
 
 const store = new SqliteStateStore(SQLITE_DB_PATH);
 const HEAD_ID = store.getOrCreateHeadId();
+if (String(process.env.CF_PERSIST_SESSION_VARS || 'false').trim().toLowerCase() !== 'true') {
+  const cleared = store.clearEphemeralSessionState();
+  if (cleared.clearedVars > 0 || cleared.clearedImports > 0) {
+    console.log(
+      `Cleared stale session state on startup (${cleared.clearedVars} vars, ${cleared.clearedImports} imports).`
+    );
+  }
+}
 
 // Short-lived single-use tickets so the browser UI never receives the cluster token
 const browserTickets = new Map<string, number>();
@@ -104,12 +112,37 @@ app.use(express.json({ limit: '2mb' }));
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
+function normalizeOriginHost(hostname: string, port: string, protocol: string): { hostname: string; port: string } {
+  let h = String(hostname || '').trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) {
+    h = h.slice(1, -1);
+  }
+  const defaultPort = protocol === 'https:' || protocol === 'wss:' ? '443' : '80';
+  const effectivePort = String(port || '').trim() || defaultPort;
+  return { hostname: h, port: effectivePort };
+}
+
+function isLoopbackHostName(hostname: string): boolean {
+  const h = String(hostname || '').trim().toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
 function isAllowedWsOrigin(originHeader: string | undefined, hostHeader: string | undefined): boolean {
   if (!originHeader) return true; // Non-browser clients (Python workers) omit Origin
   if (originHeader.toLowerCase() === 'null') return false;
   try {
-    const parsed = new URL(originHeader);
-    return parsed.host.toLowerCase() === String(hostHeader || '').toLowerCase();
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const rawHost = String(hostHeader || '').trim();
+    if (!rawHost) return false;
+    const parsedHost = new URL(`${parsedOrigin.protocol}//${rawHost}`);
+    const origNorm = normalizeOriginHost(parsedOrigin.hostname, parsedOrigin.port, parsedOrigin.protocol);
+    const hostNorm = normalizeOriginHost(parsedHost.hostname, parsedHost.port, parsedOrigin.protocol);
+    if (origNorm.port !== hostNorm.port) return false;
+    if (origNorm.hostname === hostNorm.hostname) return true;
+    return isLoopbackHostName(origNorm.hostname) && isLoopbackHostName(hostNorm.hostname);
   } catch {
     return false;
   }
@@ -785,23 +818,48 @@ async function executeSingleRequest(params: {
 
 async function executeBatchRequest(params: {
   batchId?: string;
+  checkpointId?: string;
+  resume?: boolean;
   tasks: Array<{ taskId?: string; type?: string; payload: any; targetNodeId?: string; requireGpu?: boolean }>;
   sharedPayload?: Record<string, any>;
   maxRetries?: number;
   timeoutMs?: number;
   requireGpu?: boolean;
 }) {
-  const { batchId, tasks, sharedPayload, maxRetries = 2, timeoutMs = 300000, requireGpu = false } = params;
+  const {
+    batchId: rawBatchId,
+    checkpointId,
+    resume = false,
+    tasks,
+    sharedPayload,
+    maxRetries = 2,
+    timeoutMs = 300000,
+    requireGpu = false,
+  } = params;
+  const batchId = (checkpointId && String(checkpointId).trim()) || rawBatchId || `batch-${Date.now()}`;
 
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { statusCode: 400, body: { error: 'tasks array is required and must not be empty' } };
+  }
+
+  // Load previously completed shards if checkpoint resume is requested
+  const cachedShards = new Map<number, any>();
+  if (checkpointId && resume) {
+    const existingBatch = store.getBatchJob(batchId);
+    if (existingBatch) {
+      for (const sh of existingBatch.shards) {
+        if (sh.status === 'completed' && sh.result) {
+          cachedShards.set(sh.shardIndex, { ...sh.result, resumedFromCheckpoint: true });
+        }
+      }
+    }
   }
 
   const anyNeedsGpu = Boolean(requireGpu) || tasks.some((t) => Boolean(t.requireGpu) || t.targetNodeId === 'auto-gpu');
   const allNeedGpu = Boolean(requireGpu) || tasks.every((t) => Boolean(t.requireGpu) || t.targetNodeId === 'auto-gpu');
   const gpuWorkersSnapshot = anyNeedsGpu ? getWorkerNodes(new Set(), true) : [];
   const workersSnapshot = getWorkerNodes(new Set(), allNeedGpu);
-  if (workersSnapshot.length === 0 || (anyNeedsGpu && gpuWorkersSnapshot.length === 0)) {
+  if (cachedShards.size < tasks.length && (workersSnapshot.length === 0 || (anyNeedsGpu && gpuWorkersSnapshot.length === 0))) {
     return {
       statusCode: 503,
       body: {
@@ -821,8 +879,27 @@ async function executeBatchRequest(params: {
   const results: any[] = new Array(tasks.length);
   let nextIdx = 0;
   let completedCount = 0;
+  let failedCount = 0;
+  let resumedCount = 0;
+
+  if (checkpointId) {
+    store.upsertBatchJob({
+      batchId,
+      totalItems: tasks.length,
+      completedItems: cachedShards.size,
+      failedItems: 0,
+      status: 'running',
+    });
+  }
 
   const runOne = async (idx: number) => {
+    if (cachedShards.has(idx)) {
+      results[idx] = cachedShards.get(idx);
+      completedCount++;
+      resumedCount++;
+      return;
+    }
+
     const spec = tasks[idx]!;
     const taskId =
       spec.taskId || `dist-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
@@ -834,8 +911,10 @@ async function executeBatchRequest(params: {
         ? { ...sharedPayload, ...spec.payload }
         : spec.payload;
     let lastErr = 'Unknown error';
+    let attemptsUsed = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attemptsUsed = attempt + 1;
       let target: WorkerNode | null = null;
       if (isPinnedTarget) {
         const pinned = nodes[spec.targetNodeId!];
@@ -891,7 +970,7 @@ async function executeBatchRequest(params: {
           durationMs
         );
 
-        results[idx] = {
+        const shardResult = {
           ...resData,
           taskId,
           index: idx,
@@ -899,8 +978,31 @@ async function executeBatchRequest(params: {
           nodeName: target.nodeName,
           durationMs,
         };
+        results[idx] = shardResult;
 
         completedCount++;
+        if (resData.error) failedCount++;
+        if (checkpointId) {
+          store.saveBatchShard({
+            batchId,
+            shardIndex: idx,
+            taskId,
+            status: resData.error ? 'failed' : 'completed',
+            assignedNodeId: target.nodeId,
+            nodeName: target.nodeName,
+            attempts: attemptsUsed,
+            result: resData.error ? null : shardResult,
+            errorText: resData.error || null,
+          });
+          store.upsertBatchJob({
+            batchId,
+            totalItems: tasks.length,
+            completedItems: completedCount - failedCount,
+            failedItems: failedCount,
+            status: 'running',
+          });
+        }
+
         broadcastToBrowsers({
           type: 'task_progress',
           batchId,
@@ -925,6 +1027,7 @@ async function executeBatchRequest(params: {
     }
 
     completedCount++;
+    failedCount++;
     results[idx] = {
       taskId,
       index: idx,
@@ -932,6 +1035,24 @@ async function executeBatchRequest(params: {
       error: lastErr,
       images: [],
     };
+    if (checkpointId) {
+      store.saveBatchShard({
+        batchId,
+        shardIndex: idx,
+        taskId,
+        status: 'failed',
+        attempts: attemptsUsed,
+        result: null,
+        errorText: lastErr,
+      });
+      store.upsertBatchJob({
+        batchId,
+        totalItems: tasks.length,
+        completedItems: completedCount - failedCount,
+        failedItems: failedCount,
+        status: 'running',
+      });
+    }
     broadcastToBrowsers({
       type: 'task_progress',
       batchId,
@@ -955,11 +1076,23 @@ async function executeBatchRequest(params: {
 
   await Promise.all(runners);
 
+  if (checkpointId) {
+    store.upsertBatchJob({
+      batchId,
+      totalItems: tasks.length,
+      completedItems: tasks.length - failedCount,
+      failedItems: failedCount,
+      status: failedCount === 0 ? 'completed' : failedCount < tasks.length ? 'partial' : 'failed',
+    });
+  }
+
   return {
     statusCode: 200,
     body: {
       status: 'success',
+      batchId,
       total: tasks.length,
+      resumedCount,
       workerCount: workersSnapshot.length,
       results,
     },
@@ -2194,6 +2327,12 @@ function attachSocketHandlers(
           `Node registered [${role}/${nodeOrigin}]: ${regNodeId} (${nodes[regNodeId]!.nodeName}) @ ${remoteIp}`
         );
 
+        if (role === 'notebook' && data.freshSession === true) {
+          globalImports.clear();
+          store.clearVars();
+          store.clearImports();
+        }
+
         if (role === 'worker') {
           sendToNode(regNodeId, {
             type: 'specs',
@@ -2206,36 +2345,39 @@ function attachSocketHandlers(
             nodeId: regNodeId,
             nodeName: nodes[regNodeId]!.nodeName,
           });
-        }
 
-        if (globalImports.size > 0) {
-          sendToNode(regNodeId, {
-            type: 'import_sync',
-            taskId: 'initial-sync-' + Date.now(),
-            payload: { imports: Array.from(globalImports).join('\n') },
-          });
-        }
-
-        const raw = store.getAllVars();
-        if (Object.keys(raw).length > 0 && nodes[regNodeId]?.ws?.readyState === WebSocket.OPEN) {
-          const vars: Record<string, any> = {};
-          for (const [k, v] of Object.entries(raw)) {
-            try {
-              vars[k] = JSON.parse(v);
-            } catch {
-              vars[k] = v;
-            }
+          if (globalImports.size > 0) {
+            sendToNode(regNodeId, {
+              type: 'import_sync',
+              taskId: 'initial-sync-' + Date.now(),
+              payload: { imports: Array.from(globalImports).join('\n') },
+            });
           }
-          try {
-            nodes[regNodeId]!.ws.send(
-              JSON.stringify({
-                type: 'var_sync',
-                taskId: 'var-sync-initial-' + Date.now(),
-                payload: { vars },
-              })
-            );
-          } catch {
-            // ignore
+
+          const raw = store.getAllVars();
+          if (Object.keys(raw).length > 0 && nodes[regNodeId]?.ws?.readyState === WebSocket.OPEN) {
+            const parsedVars: Record<string, any> = {};
+            for (const [k, v] of Object.entries(raw)) {
+              try {
+                parsedVars[k] = JSON.parse(v);
+              } catch {
+                parsedVars[k] = v;
+              }
+            }
+            const safeVars = sanitizeSyncedVars(parsedVars);
+            if (Object.keys(safeVars).length > 0) {
+              try {
+                nodes[regNodeId]!.ws.send(
+                  JSON.stringify({
+                    type: 'var_sync',
+                    taskId: 'var-sync-initial-' + Date.now(),
+                    payload: { vars: safeVars },
+                  })
+                );
+              } catch {
+                // ignore
+              }
+            }
           }
         }
         return;
@@ -2347,6 +2489,56 @@ function attachSocketHandlers(
           try {
             if (action === 'cluster_info') {
               reply({ status: 'success', agents: buildAvailableWorkersSnapshot() });
+            } else if (action === 'exp_start_run') {
+              const run = store.createExperimentRun({
+                experimentName: String(rpcPayload.experiment || 'default'),
+                name: rpcPayload.name ? String(rpcPayload.name) : undefined,
+                nodeId: senderNodeId || 'worker',
+                params: rpcPayload.params && typeof rpcPayload.params === 'object' ? rpcPayload.params : {},
+                tags: rpcPayload.tags && typeof rpcPayload.tags === 'object' ? rpcPayload.tags : {},
+              });
+              broadcastToBrowsers({ type: 'experiments_updated', runId: run.id });
+              reply({ status: 'success', run });
+            } else if (action === 'exp_log_params') {
+              const runId = String(rpcPayload.runId || '').trim();
+              const updated = runId
+                ? store.updateExperimentRun(runId, {
+                    params: rpcPayload.params && typeof rpcPayload.params === 'object' ? rpcPayload.params : {},
+                  })
+                : null;
+              if (!updated) {
+                reply({ error: 'Run not found' }, 404);
+              } else {
+                broadcastToBrowsers({ type: 'experiments_updated', runId });
+                reply({ status: 'success', run: updated });
+              }
+            } else if (action === 'exp_log_metric') {
+              const runId = String(rpcPayload.runId || '').trim();
+              const existing = runId ? store.getExperimentRun(runId) : null;
+              if (!existing) {
+                reply({ error: 'Run not found' }, 404);
+              } else {
+                const items = Array.isArray(rpcPayload.metrics)
+                  ? rpcPayload.metrics
+                  : [{ key: rpcPayload.key, value: rpcPayload.value, step: rpcPayload.step ?? 0 }];
+                const count = store.logRunMetrics(runId, items);
+                broadcastToBrowsers({ type: 'experiments_updated', runId });
+                reply({ status: 'success', logged: count });
+              }
+            } else if (action === 'exp_end_run') {
+              const runId = String(rpcPayload.runId || '').trim();
+              const updated = runId
+                ? store.updateExperimentRun(runId, {
+                    status: String(rpcPayload.status || 'finished'),
+                    finishedAt: Date.now(),
+                  })
+                : null;
+              if (!updated) {
+                reply({ error: 'Run not found' }, 404);
+              } else {
+                broadcastToBrowsers({ type: 'experiments_updated', runId });
+                reply({ status: 'success', run: updated });
+              }
             } else if (isCloudCaller && !allowCloudRpc) {
               reply(
                 {
@@ -3087,6 +3279,184 @@ app.get('/ssm/params/:name/value', authMiddleware, (req: Request<{ name: string 
     return;
   }
   res.json({ status: 'found', found: true, ...found });
+});
+
+// ── Batch Job Checkpoints (cf.map progress & resume) ─────────────────────────
+app.get('/batches', authMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 100);
+  res.json({ status: 'success', batches: store.listBatchJobs(limit) });
+});
+
+app.get('/batches/:batchId', authMiddleware, (req: Request<{ batchId: string }>, res: Response) => {
+  const batch = store.getBatchJob(String(req.params.batchId || '').trim());
+  if (!batch) {
+    res.status(404).json({ status: 'error', error: 'Batch checkpoint not found' });
+    return;
+  }
+  res.json({ status: 'success', batch });
+});
+
+// ── Experiment Tracking REST API ─────────────────────────────────────────────
+app.get('/experiments', authMiddleware, (_req: Request, res: Response) => {
+  res.json({ status: 'success', experiments: store.listExperiments() });
+});
+
+app.post('/experiments', authMiddleware, (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ status: 'error', error: 'Experiment name is required' });
+    return;
+  }
+  const exp = store.getOrCreateExperiment(name, String(req.body?.description || ''));
+  broadcastToBrowsers({ type: 'experiments_updated', experimentId: exp.id });
+  res.json({ status: 'success', experiment: exp });
+});
+
+app.get('/experiments/:id/runs', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
+  const runs = store.listExperimentRuns(String(req.params.id || '').trim(), limit);
+  res.json({ status: 'success', runs });
+});
+
+app.post('/experiments/:id/runs', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  const expKey = String(req.params.id || '').trim();
+  const run = store.createExperimentRun({
+    experimentId: expKey,
+    experimentName: String(req.body?.experimentName || expKey || 'default'),
+    name: req.body?.name ? String(req.body.name) : undefined,
+    nodeId: String(req.body?.nodeId || 'head'),
+    params: req.body?.params && typeof req.body.params === 'object' ? req.body.params : {},
+    tags: req.body?.tags && typeof req.body.tags === 'object' ? req.body.tags : {},
+    notebookPath: String(req.body?.notebookPath || ''),
+  });
+  broadcastToBrowsers({ type: 'experiments_updated', runId: run.id });
+  res.json({ status: 'success', run });
+});
+
+app.get('/experiments/:id/export', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  const expKey = String(req.params.id || '').trim();
+  const fmt = String(req.query.format || 'mlflow_json').trim().toLowerCase();
+  const runs = store.listExperimentRuns(expKey === 'all' ? undefined : expKey, 500);
+  if (fmt === 'csv') {
+    const paramKeys = Array.from(new Set(runs.flatMap((r) => Object.keys(r.params || {})))).sort();
+    const metricKeys = Array.from(new Set(runs.flatMap((r) => Object.keys(r.metrics || {})))).sort();
+    const csvEsc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'run_id',
+      'experiment',
+      'name',
+      'status',
+      'node_id',
+      'started_at',
+      'finished_at',
+      ...paramKeys.map((k) => `param.${k}`),
+      ...metricKeys.map((k) => `metric.${k}`),
+    ];
+    const lines = [headers.map(csvEsc).join(',')];
+    for (const r of runs) {
+      lines.push(
+        [
+          r.id,
+          r.experimentName,
+          r.name,
+          r.status,
+          r.nodeId,
+          r.startedAt,
+          r.finishedAt ?? '',
+          ...paramKeys.map((k) => r.params?.[k] ?? ''),
+          ...metricKeys.map((k) => r.metrics?.[k] ?? ''),
+        ]
+          .map(csvEsc)
+          .join(',')
+      );
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.send(lines.join('\n'));
+    return;
+  }
+  res.json({
+    format: 'computefabric-mlflow-v1',
+    exportedAt: new Date().toISOString(),
+    experiment: expKey,
+    runs,
+  });
+});
+
+app.get('/runs', authMiddleware, (req: Request, res: Response) => {
+  const exp = req.query.experiment ? String(req.query.experiment).trim() : undefined;
+  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
+  res.json({ status: 'success', runs: store.listExperimentRuns(exp, limit) });
+});
+
+app.get('/runs/:runId', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {
+  const run = store.getExperimentRun(String(req.params.runId || '').trim());
+  if (!run) {
+    res.status(404).json({ status: 'error', error: 'Run not found' });
+    return;
+  }
+  res.json({ status: 'success', run });
+});
+
+app.patch('/runs/:runId', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {
+  const runId = String(req.params.runId || '').trim();
+  const updated = store.updateExperimentRun(runId, {
+    status: req.body?.status,
+    name: req.body?.name,
+    params: req.body?.params && typeof req.body.params === 'object' ? req.body.params : undefined,
+    tags: req.body?.tags && typeof req.body.tags === 'object' ? req.body.tags : undefined,
+    finishedAt: req.body?.finishedAt,
+  });
+  if (!updated) {
+    res.status(404).json({ status: 'error', error: 'Run not found' });
+    return;
+  }
+  broadcastToBrowsers({ type: 'experiments_updated', runId });
+  res.json({ status: 'success', run: updated });
+});
+
+app.delete('/runs/:runId', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {
+  const runId = String(req.params.runId || '').trim();
+  const ok = store.deleteExperimentRun(runId);
+  if (!ok) {
+    res.status(404).json({ status: 'error', error: 'Run not found' });
+    return;
+  }
+  broadcastToBrowsers({ type: 'experiments_updated', runId });
+  res.json({ status: 'success', deleted: runId });
+});
+
+app.post('/runs/:runId/metrics', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {
+  const runId = String(req.params.runId || '').trim();
+  const run = store.getExperimentRun(runId);
+  if (!run) {
+    res.status(404).json({ status: 'error', error: 'Run not found' });
+    return;
+  }
+  const items = Array.isArray(req.body?.metrics)
+    ? req.body.metrics
+    : [{ key: req.body?.key, value: req.body?.value, step: req.body?.step ?? 0 }];
+  const logged = store.logRunMetrics(runId, items);
+  broadcastToBrowsers({ type: 'experiments_updated', runId });
+  res.json({ status: 'success', logged });
+});
+
+app.post('/runs/:runId/artifacts', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {
+  const runId = String(req.params.runId || '').trim();
+  const run = store.getExperimentRun(runId);
+  if (!run) {
+    res.status(404).json({ status: 'error', error: 'Run not found' });
+    return;
+  }
+  const art = store.addRunArtifact({
+    runId,
+    name: String(req.body?.name || 'artifact'),
+    blobId: String(req.body?.blobId || ''),
+    sizeBytes: Number(req.body?.sizeBytes || 0),
+    sha256: String(req.body?.sha256 || ''),
+    mimeType: String(req.body?.mimeType || 'application/octet-stream'),
+  });
+  broadcastToBrowsers({ type: 'experiments_updated', runId });
+  res.json({ status: 'success', artifact: art });
 });
 
 function startLanDiscoveryBeacon() {

@@ -77,7 +77,7 @@ function restoreWorkbenchLayoutPrefs() {
     }
     const savedPanel = localStorage.getItem('computefabric_sidebar_panel');
     const savedOpen = localStorage.getItem('computefabric_sidebar_open') === 'true';
-    if (savedPanel && ['files', 'outline', 'variables', 'sessions', 'checkpoints'].includes(savedPanel)) {
+    if (savedPanel && ['files', 'outline', 'variables', 'sessions', 'checkpoints', 'experiments'].includes(savedPanel)) {
         activeSidebarPanel = savedPanel;
     }
     if (savedOpen) {
@@ -259,6 +259,7 @@ function refreshActiveSidebarPanel() {
     else if (activeSidebarPanel === 'variables') refreshVariablesSidebar();
     else if (activeSidebarPanel === 'sessions') refreshSessionsSidebar();
     else if (activeSidebarPanel === 'checkpoints') refreshCheckpointsSidebar();
+    else if (activeSidebarPanel === 'experiments') refreshExperimentsSidebar();
 }
 
 // ── 1) Server-Side File Browser ────────────────────────────────────────────
@@ -768,6 +769,9 @@ async function openWorkspaceFile(relPath) {
             await processNotebookFile(virtualFile);
             renderTabBar();
             showNotebookCanvasView();
+            cachedVariablesList = [];
+            renderDebugSidebarState({ finished: true });
+            if (sidebarOpen) refreshActiveSidebarPanel();
         } else {
             saveCurrentTabSnapshot();
             const newTab = {
@@ -973,10 +977,26 @@ async function refreshVariablesSidebar() {
     try {
         const res = await fetch(`/api/variables?sessionId=${encodeURIComponent(getActiveSessionId())}`);
         const data = await res.json();
-        cachedVariablesList = data.variables || [];
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        cachedVariablesList = Array.isArray(data.variables) ? data.variables : [];
         renderFilteredVariablesList();
+    } catch (err) {
+        cachedVariablesList = [];
+        listEl.innerHTML = `<div class="sidebar-empty">${escapeHtml(err?.message || 'Could not load variables.')}</div>`;
+    }
+}
+
+async function syncDebugSidebarForActiveSession() {
+    try {
+        const res = await fetch(`/api/debug/state?sessionId=${encodeURIComponent(getActiveSessionId())}`);
+        if (!res.ok) {
+            renderDebugSidebarState({ finished: true });
+            return;
+        }
+        const state = await res.json();
+        renderDebugSidebarState(state);
     } catch {
-        listEl.innerHTML = '<div class="sidebar-empty">Could not load variables.</div>';
+        renderDebugSidebarState({ finished: true });
     }
 }
 
@@ -1261,6 +1281,9 @@ async function createNewNotebookTab() {
     showNotebookCanvasView();
     resetNotebookCanvas(title);
     renderTabBar();
+    cachedVariablesList = [];
+    renderDebugSidebarState({ finished: true });
+    if (sidebarOpen) refreshActiveSidebarPanel();
     showToast(`Opened new tab (${title})`, 'info');
 }
 
@@ -1279,8 +1302,10 @@ function switchWorkspaceTab(tabId) {
         if (target.snapshot) {
             restoreCellsSnapshot(target.snapshot);
         }
+        syncDebugSidebarForActiveSession();
     } else {
         renderFileViewerInMain(target);
+        renderDebugSidebarState({ finished: true });
     }
     renderTabBar();
     if (sidebarOpen) refreshActiveSidebarPanel();
@@ -2002,4 +2027,136 @@ async function actionShutdownServer() {
     } catch {
         showToast('Server stopped.', 'info');
     }
+}
+
+// ── Experiments & Metrics Sidebar + Inline SVG Sparklines ──────────────────
+
+async function refreshExperimentsSidebar() {
+    const listEl = document.getElementById('experiments-list');
+    const filterEl = document.getElementById('experiments-filter-select');
+    if (!listEl) return;
+    const selectedExp = filterEl ? filterEl.value : '';
+    try {
+        const [expRes, runsRes] = await Promise.all([
+            fetch('/api/experiments'),
+            fetch(`/api/runs${selectedExp ? `?experiment=${encodeURIComponent(selectedExp)}` : ''}`),
+        ]);
+        const expData = await expRes.json();
+        const runsData = await runsRes.json();
+
+        if (filterEl && Array.isArray(expData.experiments)) {
+            const opts = ['<option value="">All Experiments</option>'].concat(
+                expData.experiments.map(e =>
+                    `<option value="${escapeHtml(e.id)}"${e.id === selectedExp ? ' selected' : ''}>${escapeHtml(e.name)} (${Number(e.runCount || 0)})</option>`
+                )
+            );
+            filterEl.innerHTML = opts.join('');
+        }
+
+        const runs = runsData.runs || [];
+        if (runs.length === 0) {
+            listEl.innerHTML = '<div class="sidebar-empty">No experiment runs yet. Use <code>with cf.start_run("my-exp"): cf.log_metric("loss", 0.1)</code> in any cell.</div>';
+            return;
+        }
+
+        listEl.innerHTML = runs.map(r => {
+            const jsId = typeof cfJsArg === 'function' ? cfJsArg(r.id) : escapeHtml(JSON.stringify(String(r.id)));
+            const metricEntries = Object.entries(r.metrics || {}).slice(0, 4);
+            const paramEntries = Object.entries(r.params || {}).slice(0, 4);
+            const statusColor = r.status === 'finished' ? '#16a34a' : r.status === 'failed' ? '#dc2626' : '#2563eb';
+            const metricChips = metricEntries.map(([k, v]) =>
+                `<span class="var-type" title="${escapeHtml(k)}">${escapeHtml(k)}: ${escapeHtml(Number(v).toFixed(4))}</span>`
+            ).join(' ');
+            const paramLine = paramEntries.map(([k, v]) => `${escapeHtml(k)}=${escapeHtml(v)}`).join(', ');
+            const sparkSvg = _buildRunMetricSparklineSvg(r.metricHistory || {});
+            return `
+                <div class="var-row var-row-clickable" onclick="openExperimentRunInSplit(${jsId})" title="Click to inspect run & metric curves">
+                    <div class="var-row-head">
+                        <span class="var-name">${escapeHtml(r.name || r.id)}</span>
+                        <span class="var-type" style="color:${statusColor};">${escapeHtml(r.status)}</span>
+                        <button type="button" class="mini-icon-btn danger" onclick="event.stopPropagation(); deleteExperimentRun(${jsId})" title="Delete run">&times;</button>
+                    </div>
+                    <div class="var-preview">${escapeHtml(r.experimentName || 'default')} &middot; ${escapeHtml(r.nodeId || 'head')}</div>
+                    ${paramLine ? `<div class="var-preview" style="font-size:11px;opacity:0.85;">${paramLine}</div>` : ''}
+                    ${metricChips ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${metricChips}</div>` : ''}
+                    ${sparkSvg}
+                </div>
+            `;
+        }).join('');
+    } catch {
+        listEl.innerHTML = '<div class="sidebar-empty">Could not load experiments.</div>';
+    }
+}
+
+function _buildRunMetricSparklineSvg(history) {
+    const keys = Object.keys(history || {});
+    if (!keys.length) return '';
+    const pts = history[keys[0]] || [];
+    if (pts.length < 2) return '';
+    const vals = pts.map(p => Number(p.value));
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    const span = max - min || 1;
+    const w = 180;
+    const h = 28;
+    const coords = pts.map((p, i) => {
+        const x = (i / Math.max(1, pts.length - 1)) * w;
+        const y = h - 3 - ((Number(p.value) - min) / span) * (h - 6);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    return `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="margin-top:4px;display:block;"><polyline fill="none" stroke="var(--accent, #2563eb)" stroke-width="1.6" points="${coords}"/></svg>`;
+}
+
+async function openExperimentRunInSplit(runId) {
+    try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+        const data = await res.json();
+        if (!res.ok || !data.run) throw new Error(data.error || 'Run not found');
+        const r = data.run;
+        const paramsHtml = Object.entries(r.params || {}).map(([k, v]) =>
+            `<tr><td><code>${escapeHtml(k)}</code></td><td>${escapeHtml(JSON.stringify(v))}</td></tr>`
+        ).join('') || '<tr><td colspan="2" class="sidebar-empty">No params logged</td></tr>';
+        const metricsHtml = Object.entries(r.metricHistory || {}).map(([k, pts]) => {
+            const latest = pts.length ? pts[pts.length - 1].value : '';
+            return `<div style="margin-bottom:10px;"><strong>${escapeHtml(k)}</strong> (latest: <code>${escapeHtml(latest)}</code>, ${pts.length} pts)${_buildRunMetricSparklineSvg({ [k]: pts })}</div>`;
+        }).join('') || '<div class="sidebar-empty">No metrics logged</div>';
+
+        const pane = document.getElementById('split-pane-container');
+        if (pane) {
+            splitPaneOpen = true;
+            pane.classList.remove('hidden');
+            pane.innerHTML = `
+                <div class="split-pane-header">
+                    <span>Run: ${escapeHtml(r.name)} (${escapeHtml(r.experimentName)})</span>
+                    <button type="button" class="mini-icon-btn" onclick="closeSplitPane()" title="Close">&times;</button>
+                </div>
+                <div class="split-pane-body" style="padding:14px;overflow:auto;">
+                    <div style="margin-bottom:12px;">Status: <strong>${escapeHtml(r.status)}</strong> &middot; Node: <code>${escapeHtml(r.nodeId)}</code></div>
+                    <h4 style="margin:8px 0 4px;">Parameters</h4>
+                    <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:14px;">${paramsHtml}</table>
+                    <h4 style="margin:8px 0 4px;">Metrics</h4>
+                    ${metricsHtml}
+                </div>
+            `;
+        }
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function deleteExperimentRun(runId) {
+    try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Failed to delete run');
+        showToast('Deleted experiment run', 'success');
+        refreshExperimentsSidebar();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+function exportExperimentsCsv() {
+    const filterEl = document.getElementById('experiments-filter-select');
+    const expId = (filterEl && filterEl.value) ? filterEl.value : 'all';
+    window.location.href = `/api/experiments/${encodeURIComponent(expId)}/export?format=csv`;
 }

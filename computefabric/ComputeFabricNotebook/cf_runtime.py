@@ -105,6 +105,37 @@ class RemoteFuture:
         return self._future.done()
 
 
+class ExperimentRun:
+    """Context manager for tracking parameters, metrics, and artifacts in ComputeFabric."""
+
+    def __init__(self, runtime, run_data: dict):
+        self._runtime = runtime
+        self.data = run_data or {}
+        self.run_id = self.data.get("id", "")
+        self.experiment_id = self.data.get("experimentId", "")
+        self.experiment_name = self.data.get("experimentName", "default")
+        self.name = self.data.get("name", self.run_id)
+
+    def log_params(self, params: dict):
+        return self._runtime.log_params(params, run_id=self.run_id)
+
+    def log_metric(self, key: str, value: float, step: int = 0):
+        return self._runtime.log_metric(key, value, step=step, run_id=self.run_id)
+
+    def log_metrics(self, metrics: dict, step: int = 0):
+        return self._runtime.log_metrics(metrics, step=step, run_id=self.run_id)
+
+    def end(self, status: str = "finished"):
+        return self._runtime.end_run(status=status, run_id=self.run_id)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.end(status="failed" if exc_type is not None else "finished")
+        return False
+
+
 class ComputeFabricRuntime:
     """Cluster-aware distributed execution helpers exposed as `cf` inside notebook cells."""
 
@@ -112,6 +143,7 @@ class ComputeFabricRuntime:
         self.comm_server_url = comm_server_url.rstrip("/")
         self.cluster_token = cluster_token
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+        self._active_run_id = None
 
     def _headers(self):
         return {"X-CF-Token": self.cluster_token} if self.cluster_token else {}
@@ -230,8 +262,23 @@ class ComputeFabricRuntime:
             results.append(f.result(timeout=remaining))
         return results
 
-    def map(self, fn, items, chunk_size=None, timeout=300, fallback_local=True, require_gpu=False):
-        """Distribute `fn(item)` across all connected worker containers in parallel."""
+    def map(
+        self,
+        fn,
+        items,
+        chunk_size=None,
+        timeout=300,
+        fallback_local=True,
+        require_gpu=False,
+        checkpoint_id=None,
+        resume=True,
+        max_retries=2,
+    ):
+        """Distribute `fn(item)` across all connected worker containers in parallel.
+
+        Pass `checkpoint_id="my-sweep"` to persist shard progress in SQLite so interrupted
+        or preempted batches resume automatically without re-running finished shards.
+        """
         item_list = list(items)
         if not item_list:
             return []
@@ -242,14 +289,14 @@ class ComputeFabricRuntime:
             workers = []
 
         workers = [w for w in workers if not require_gpu or w.get("gpuCount", 0) > 0]
-        if not workers:
+        if not workers and not checkpoint_id:
             if fallback_local and not require_gpu:
                 print("[cf.map] No worker containers connected; executing locally.", flush=True)
                 return [fn(x) for x in item_list]
             msg = "No GPU worker nodes connected to distribute cf.map(require_gpu=True)" if require_gpu else "No worker containers connected to distribute cf.map()"
             raise RuntimeError(msg)
 
-        total_slots = max(1, sum(max(1, w.get("maxConcurrent", 1)) for w in workers))
+        total_slots = max(1, sum(max(1, w.get("maxConcurrent", 1)) for w in workers)) if workers else 1
         if chunk_size is None:
             num_chunks = min(len(item_list), total_slots * 2)
             chunk_size = max(1, math.ceil(len(item_list) / num_chunks))
@@ -259,7 +306,7 @@ class ComputeFabricRuntime:
         fn_source, fn_name = _extract_callable_source(fn)
         py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
 
-        batch_id = f"batch-{uuid.uuid4().hex[:8]}"
+        batch_id = str(checkpoint_id).strip() if checkpoint_id else f"batch-{uuid.uuid4().hex[:8]}"
         shared_payload = {
             "mode": "map_chunk",
             "py_version": py_version,
@@ -271,7 +318,7 @@ class ComputeFabricRuntime:
         for idx, chunk in enumerate(chunks):
             batch_tasks.append(
                 {
-                    "taskId": f"cf-map-{uuid.uuid4().hex[:8]}-{idx}",
+                    "taskId": f"cf-map-{batch_id}-{idx}",
                     "type": "execute",
                     "requireGpu": bool(require_gpu),
                     "payload": {
@@ -288,9 +335,11 @@ class ComputeFabricRuntime:
                 headers=self._headers(),
                 json={
                     "batchId": batch_id,
+                    "checkpointId": str(checkpoint_id).strip() if checkpoint_id else None,
+                    "resume": bool(resume and checkpoint_id),
                     "sharedPayload": shared_payload,
                     "tasks": batch_tasks,
-                    "maxRetries": 2,
+                    "maxRetries": int(max_retries),
                     "timeoutMs": int(timeout * 1000),
                     "requireGpu": bool(require_gpu),
                 },
@@ -310,6 +359,7 @@ class ComputeFabricRuntime:
         resp.raise_for_status()
         body = resp.json()
         results = body.get("results", [])
+        resumed_count = int(body.get("resumedCount", 0) or 0)
 
         combined = []
         used_nodes = set()
@@ -323,11 +373,105 @@ class ComputeFabricRuntime:
             chunk_res = self._decode_remote_result(r)
             combined.extend(chunk_res)
 
+        resume_note = f" ({resumed_count}/{len(chunks)} shards resumed from checkpoint '{batch_id}')" if resumed_count else ""
         print(
-            f"[cf.map] Completed {len(item_list)} item(s) across {len(used_nodes)} worker(s): {', '.join(sorted(used_nodes))}",
+            f"[cf.map] Completed {len(item_list)} item(s) across {len(used_nodes)} worker(s): {', '.join(sorted(used_nodes))}{resume_note}",
             flush=True,
         )
         return combined
+
+    # ── Experiment Tracking API ──────────────────────────────────────────────
+
+    def start_run(self, experiment: str = "default", name: str = None, params: dict = None, tags: dict = None) -> ExperimentRun:
+        """Start a tracked experiment run (usable as a context manager)."""
+        import urllib.parse
+
+        exp_name = str(experiment or "default").strip() or "default"
+        encoded = urllib.parse.quote(exp_name, safe="")
+        resp = requests.post(
+            f"{self.comm_server_url}/experiments/{encoded}/runs",
+            headers=self._headers(),
+            json={
+                "experimentName": exp_name,
+                "name": name,
+                "params": params or {},
+                "tags": tags or {},
+                "nodeId": "head",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        run_data = resp.json().get("run") or {}
+        self._active_run_id = run_data.get("id")
+        return ExperimentRun(self, run_data)
+
+    def log_params(self, params: dict, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() first or pass run_id=...")
+        resp = requests.patch(
+            f"{self.comm_server_url}/runs/{rid}",
+            headers=self._headers(),
+            json={"params": params or {}},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return resp.json().get("run")
+
+    def log_metric(self, key: str, value: float, step: int = 0, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() first or pass run_id=...")
+        resp = requests.post(
+            f"{self.comm_server_url}/runs/{rid}/metrics",
+            headers=self._headers(),
+            json={"key": str(key), "value": float(value), "step": int(step)},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def log_metrics(self, metrics: dict, step: int = 0, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() first or pass run_id=...")
+        batch = [{"key": str(k), "value": float(v), "step": int(step)} for k, v in (metrics or {}).items()]
+        resp = requests.post(
+            f"{self.comm_server_url}/runs/{rid}/metrics",
+            headers=self._headers(),
+            json={"metrics": batch},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def end_run(self, status: str = "finished", run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            return None
+        resp = requests.patch(
+            f"{self.comm_server_url}/runs/{rid}",
+            headers=self._headers(),
+            json={"status": str(status), "finishedAt": int(time.time() * 1000)},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        if rid == self._active_run_id:
+            self._active_run_id = None
+        return resp.json().get("run")
+
+    def list_experiments(self):
+        resp = requests.get(f"{self.comm_server_url}/experiments", headers=self._headers(), timeout=10)
+        resp.raise_for_status()
+        return resp.json().get("experiments", [])
+
+    def list_runs(self, experiment: str = None, limit: int = 100):
+        params = {"limit": int(limit)}
+        if experiment:
+            params["experiment"] = str(experiment)
+        resp = requests.get(f"{self.comm_server_url}/runs", headers=self._headers(), params=params, timeout=10)
+        resp.raise_for_status()
+        return resp.json().get("runs", [])
 
     def get_param(self, name: str, default=None):
         """Fetch a Systems Manager parameter (decrypts secrets transparently on Head)."""

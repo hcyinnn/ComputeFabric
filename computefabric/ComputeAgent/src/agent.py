@@ -56,6 +56,9 @@ def agent_log(*args, **kwargs):
 
 
 app = Flask(__name__)
+_LOCAL_RPC_SECRET = secrets.token_hex(24)
+os.environ["CF_LOCAL_RPC_SECRET"] = _LOCAL_RPC_SECRET
+os.environ["CF_LOCAL_RPC_PORT"] = str(os.getenv("PORT", "5000"))
 
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
@@ -1735,6 +1738,26 @@ def dashboard():
         is_connected=state.is_connected,
         server_url=state.server_url,
     )
+
+
+@app.route("/_internal/cf_rpc", methods=["POST"])
+def internal_cf_rpc_bridge():
+    # Strictly loopback-only + ephemeral per-process secret for local dist_worker subprocesses
+    remote = request.remote_addr or ""
+    if remote not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return jsonify({"error": "Forbidden"}), 403
+    hdr = (request.headers.get("X-CF-Local-RPC") or "").strip()
+    if not hdr or not hmac.compare_digest(hdr, _LOCAL_RPC_SECRET):
+        return jsonify({"error": "Unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").strip()
+    payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    timeout = float(body.get("timeout") or 30)
+    try:
+        res = _cf_rpc_call(action, payload, timeout=timeout)
+        return jsonify({"status": "ok", "body": res})
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
 
 
 @app.route("/health")

@@ -87,12 +87,43 @@ class WorkerRemoteFuture:
         return self._future.done()
 
 
+class WorkerExperimentRun:
+    """Context manager for logging parameters & metrics from remote workers via Head RPC."""
+
+    def __init__(self, runtime, run_data: dict):
+        self._runtime = runtime
+        self.data = run_data or {}
+        self.run_id = self.data.get("id", "")
+        self.experiment_name = self.data.get("experimentName", "default")
+        self.name = self.data.get("name", self.run_id)
+
+    def log_params(self, params: dict):
+        return self._runtime.log_params(params, run_id=self.run_id)
+
+    def log_metric(self, key: str, value: float, step: int = 0):
+        return self._runtime.log_metric(key, value, step=step, run_id=self.run_id)
+
+    def log_metrics(self, metrics: dict, step: int = 0):
+        return self._runtime.log_metrics(metrics, step=step, run_id=self.run_id)
+
+    def end(self, status: str = "finished"):
+        return self._runtime.end_run(status=status, run_id=self.run_id)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.end(status="failed" if exc_type is not None else "finished")
+        return False
+
+
 class WorkerComputeFabricRuntime:
-    """Provides `cf.map`, `cf.submit`, `cf.gather`, and `cf.cluster_info` inside worker cells."""
+    """Provides `cf.map`, `cf.submit`, `cf.gather`, `cf.start_run`, and `cf.cluster_info` inside worker cells."""
 
     def __init__(self, rpc_call):
         self._rpc_call = rpc_call
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+        self._active_run_id = None
 
     def cluster_info(self):
         resp = self._rpc_call("cluster_info", {}, timeout=10)
@@ -241,3 +272,50 @@ class WorkerComputeFabricRuntime:
             flush=True,
         )
         return combined
+
+    def start_run(self, experiment: str = "default", name: str = None, params: dict = None, tags: dict = None):
+        resp = self._rpc_call(
+            "exp_start_run",
+            {
+                "experiment": str(experiment or "default"),
+                "name": name,
+                "params": params or {},
+                "tags": tags or {},
+            },
+            timeout=15,
+        )
+        run_data = resp.get("run") or {}
+        self._active_run_id = run_data.get("id")
+        return WorkerExperimentRun(self, run_data)
+
+    def log_params(self, params: dict, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() or pass run_id=...")
+        return self._rpc_call("exp_log_params", {"runId": rid, "params": params or {}}, timeout=15)
+
+    def log_metric(self, key: str, value: float, step: int = 0, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() or pass run_id=...")
+        return self._rpc_call(
+            "exp_log_metric",
+            {"runId": rid, "key": str(key), "value": float(value), "step": int(step)},
+            timeout=15,
+        )
+
+    def log_metrics(self, metrics: dict, step: int = 0, run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() or pass run_id=...")
+        batch = [{"key": str(k), "value": float(v), "step": int(step)} for k, v in (metrics or {}).items()]
+        return self._rpc_call("exp_log_metric", {"runId": rid, "metrics": batch}, timeout=15)
+
+    def end_run(self, status: str = "finished", run_id: str = None):
+        rid = run_id or self._active_run_id
+        if not rid:
+            return None
+        res = self._rpc_call("exp_end_run", {"runId": rid, "status": str(status)}, timeout=15)
+        if rid == self._active_run_id:
+            self._active_run_id = None
+        return res
