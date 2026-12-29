@@ -116,6 +116,9 @@ class ExperimentRun:
         self.experiment_name = self.data.get("experimentName", "default")
         self.name = self.data.get("name", self.run_id)
 
+    def log_param(self, key: str, value):
+        return self._runtime.log_param(key, value, run_id=self.run_id)
+
     def log_params(self, params: dict):
         return self._runtime.log_params(params, run_id=self.run_id)
 
@@ -407,6 +410,9 @@ class ComputeFabricRuntime:
         run_data = resp.json().get("run") or {}
         self._active_run_id = run_data.get("id")
         return ExperimentRun(self, run_data)
+
+    def log_param(self, key: str, value, run_id: str = None):
+        return self.log_params({str(key): value}, run_id=run_id)
 
     def log_params(self, params: dict, run_id: str = None):
         rid = run_id or self._active_run_id

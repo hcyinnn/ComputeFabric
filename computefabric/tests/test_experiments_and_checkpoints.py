@@ -135,6 +135,7 @@ class TestExperimentsAndCheckpoints(unittest.TestCase):
     def test_02_worker_remote_experiment_logging_via_rpc(self):
         def _train_on_worker(lr):
             with cf.start_run(experiment="worker-exp", name=f"w-lr-{lr}", params={"lr": lr}) as r:
+                r.log_param("optimizer", "adamw")
                 r.log_metric("loss", lr * 10.0, step=1)
                 r.log_artifact(b"remote-model-weights-v1", name="worker_weights.pt")
                 return r.run_id
@@ -143,6 +144,7 @@ class TestExperimentsAndCheckpoints(unittest.TestCase):
         runs = self.rt.list_runs(experiment="worker-exp")
         rec = next(r for r in runs if r["id"] == run_id)
         self.assertEqual(rec["status"], "finished")
+        self.assertEqual(rec["params"].get("optimizer"), "adamw")
         self.assertAlmostEqual(rec["metrics"]["loss"], 0.2, places=5)
         self.assertNotEqual(rec["nodeId"], "head")
         artifacts = rec.get("artifacts") or []

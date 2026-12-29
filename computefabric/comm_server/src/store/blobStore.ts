@@ -19,15 +19,17 @@ export class LocalBlobStore {
   private readonly maxStoreBytes: number;
 
   constructor(baseDir: string) {
-    this.rootDir = path.join(baseDir, 'blobs');
+    const envDir = (process.env.CF_BLOB_DIR || '').trim();
+    this.rootDir = envDir ? path.resolve(envDir) : path.join(baseDir, 'blobs');
     this.maxBlobBytes = Math.max(
       1024 * 1024,
       Number(process.env.CF_MAX_BLOB_BYTES || 256 * 1024 * 1024)
     );
-    this.maxStoreBytes = Math.max(
-      this.maxBlobBytes,
-      Number(process.env.CF_MAX_BLOB_STORE_BYTES || 4 * 1024 * 1024 * 1024)
-    );
+    const maxGb = Number(process.env.CF_BLOB_MAX_GB || 0);
+    const envStoreBytes =
+      Number(process.env.CF_MAX_BLOB_STORE_BYTES || 0) ||
+      (Number.isFinite(maxGb) && maxGb > 0 ? Math.floor(maxGb * 1024 * 1024 * 1024) : 4 * 1024 * 1024 * 1024);
+    this.maxStoreBytes = Math.max(this.maxBlobBytes, envStoreBytes);
     fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
   }
 
