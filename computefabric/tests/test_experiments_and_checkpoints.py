@@ -136,6 +136,7 @@ class TestExperimentsAndCheckpoints(unittest.TestCase):
         def _train_on_worker(lr):
             with cf.start_run(experiment="worker-exp", name=f"w-lr-{lr}", params={"lr": lr}) as r:
                 r.log_metric("loss", lr * 10.0, step=1)
+                r.log_artifact(b"remote-model-weights-v1", name="worker_weights.pt")
                 return r.run_id
 
         run_id = self.rt.submit(_train_on_worker, 0.02, timeout=20).result(timeout=25)
@@ -144,6 +145,10 @@ class TestExperimentsAndCheckpoints(unittest.TestCase):
         self.assertEqual(rec["status"], "finished")
         self.assertAlmostEqual(rec["metrics"]["loss"], 0.2, places=5)
         self.assertNotEqual(rec["nodeId"], "head")
+        artifacts = rec.get("artifacts") or []
+        self.assertEqual(len(artifacts), 1)
+        self.assertEqual(artifacts[0]["name"], "worker_weights.pt")
+        self.assertEqual(self.rt.get_blob(artifacts[0]["sha256"], as_bytes=True), b"remote-model-weights-v1")
 
     def test_03_checkpointed_cf_map_resumes_completed_shards(self):
         # First call persists shards under checkpoint_id="sweep-ckpt-1"

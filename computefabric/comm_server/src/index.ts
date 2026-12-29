@@ -2593,6 +2593,23 @@ function attachSocketHandlers(
                 broadcastToBrowsers({ type: 'experiments_updated', runId });
                 reply({ status: 'success', run: updated });
               }
+            } else if (action === 'exp_log_artifact') {
+              const runId = String(rpcPayload.runId || '').trim();
+              const run = runId ? store.getExperimentRun(runId) : null;
+              if (!run) {
+                reply({ error: 'Run not found' }, 404);
+              } else {
+                const artifact = store.addRunArtifact({
+                  runId,
+                  name: String(rpcPayload.name || 'artifact.bin'),
+                  blobId: String(rpcPayload.blobId || rpcPayload.sha256 || ''),
+                  sizeBytes: Number(rpcPayload.sizeBytes || 0),
+                  sha256: String(rpcPayload.sha256 || ''),
+                  mimeType: String(rpcPayload.mimeType || 'application/octet-stream'),
+                });
+                broadcastToBrowsers({ type: 'experiments_updated', runId });
+                reply({ status: 'success', artifact });
+              }
             } else if (action === 'blob_put') {
               const b64 = String(rpcPayload.dataB64 || '');
               if (!b64) {

@@ -106,6 +106,9 @@ class WorkerExperimentRun:
     def log_metrics(self, metrics: dict, step: int = 0):
         return self._runtime.log_metrics(metrics, step=step, run_id=self.run_id)
 
+    def log_artifact(self, path_or_bytes, name: str = None, mime_type: str = None):
+        return self._runtime.log_artifact(path_or_bytes, name=name, mime_type=mime_type, run_id=self.run_id)
+
     def end(self, status: str = "finished"):
         return self._runtime.end_run(status=status, run_id=self.run_id)
 
@@ -205,13 +208,15 @@ class WorkerComputeFabricRuntime:
             results.append(f.result(timeout=max(0.0, deadline - time.monotonic())))
         return results
 
-    def map(self, fn, items, chunk_size=None, timeout=300):
+    def map(self, fn, items, chunk_size=None, timeout=300, require_gpu=False, checkpoint_id=None, resume=True):
         item_list = list(items)
         if not item_list:
             return []
 
         workers = self.cluster_info()
         if not workers:
+            if require_gpu:
+                raise RuntimeError("No GPU worker nodes connected for cf.map(require_gpu=True)")
             return [fn(x) for x in item_list]
 
         total_slots = max(1, sum(max(1, w.get("maxConcurrent", 1)) for w in workers))
@@ -223,7 +228,7 @@ class WorkerComputeFabricRuntime:
         fn_b64 = base64.b64encode(cloudpickle.dumps(fn)).decode("ascii")
         fn_source, fn_name = _extract_callable_source(fn)
         py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-        batch_id = f"batch-{uuid.uuid4().hex[:8]}"
+        batch_id = str(checkpoint_id).strip() if checkpoint_id else f"batch-{uuid.uuid4().hex[:8]}"
         shared_payload = {
             "mode": "map_chunk",
             "py_version": py_version,
@@ -251,6 +256,9 @@ class WorkerComputeFabricRuntime:
                 "tasks": batch_tasks,
                 "maxRetries": 2,
                 "timeoutMs": int(timeout * 1000),
+                "requireGpu": bool(require_gpu),
+                "checkpoint": bool(checkpoint_id),
+                "resume": bool(resume),
             },
             timeout=max(timeout + 30, timeout * waves + 30),
         )
@@ -347,7 +355,28 @@ class WorkerComputeFabricRuntime:
             "sha256": meta["sha256"],
             "sizeBytes": meta.get("sizeBytes", len(raw)),
             "name": meta.get("name", blob_name),
+            "mimeType": meta.get("mimeType", mime_type or "application/octet-stream"),
         }
+
+    def log_artifact(self, path_or_bytes, name: str = None, mime_type: str = None, run_id: str = None) -> dict:
+        """Upload bytes or a local file as a blob and attach it to an experiment run via Head RPC."""
+        rid = run_id or self._active_run_id
+        if not rid:
+            raise RuntimeError("No active experiment run. Call cf.start_run() or pass run_id=...")
+        blob_ref = self.put_blob(path_or_bytes, name=name, mime_type=mime_type)
+        resp = self._rpc_call(
+            "exp_log_artifact",
+            {
+                "runId": rid,
+                "name": blob_ref["name"],
+                "blobId": blob_ref["sha256"],
+                "sizeBytes": blob_ref["sizeBytes"],
+                "sha256": blob_ref["sha256"],
+                "mimeType": blob_ref.get("mimeType", mime_type or "application/octet-stream"),
+            },
+            timeout=20,
+        )
+        return resp.get("artifact") or blob_ref
 
     def get_blob(self, blob_ref, dest_path: str = None, as_bytes: bool = False):
         """Fetch and SHA-256 verify a blob from Head (cached on local disk)."""
