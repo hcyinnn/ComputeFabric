@@ -277,6 +277,60 @@ async function runComputeFabricBrowserE2E() {
         await fetch('/api/files?path=e2e_sample.csv', { method: 'DELETE' });
     });
 
+    await test('11_experiments_split_compare_cloud_burst_and_audit_log', async () => {
+        // Log 2 experiment runs with metrics & artifact via cf SDK
+        const expCell = addCell(
+            -1,
+            'code',
+            "for i, lr in enumerate([0.01, 0.001]):\n" +
+            "    with cf.start_run(experiment='e2e-exp', name=f'e2e-run-{i}', params={'lr': lr}) as r:\n" +
+            "        r.log_metrics({'loss': 1.0 - i * 0.1}, step=1)\n" +
+            "        r.log_metrics({'loss': 0.5 - i * 0.1}, step=2)\n" +
+            "        r.log_artifact(b'e2e-model-bytes', name='model.bin')\n" +
+            "print('E2E_EXP_OK')"
+        );
+        await runCell(expCell, false, 'current');
+        assert(document.getElementById(`output-${expCell}`).textContent.includes('E2E_EXP_OK'), 'experiment cell succeeded');
+
+        // Experiments sidebar + split-pane run detail + artifact download link
+        openSidebarPanel('experiments');
+        await wait(350);
+        const expList = document.getElementById('experiments-list');
+        assert(expList && expList.textContent.includes('e2e-run-'), 'experiments sidebar listed logged runs');
+
+        const firstRunRow = expList.querySelector('.var-row-clickable');
+        assert(firstRunRow !== null, 'clickable run row rendered');
+        firstRunRow.click();
+        await wait(300);
+        const splitRight = document.getElementById('split-pane-right');
+        assert(splitRight && !splitRight.classList.contains('hidden'), 'run detail opened in split-pane-right');
+        assert(splitRight.textContent.includes('Artifacts') && splitRight.textContent.includes('model.bin'), 'artifact section rendered');
+
+        // Multi-run SVG comparison
+        await openExperimentComparisonSplit();
+        await wait(250);
+        assert(splitRight.textContent.includes('Experiment Comparison'), 'comparison split opened');
+        assert(splitRight.querySelector('svg polyline') !== null, 'overlay SVG comparison chart rendered');
+        toggleSplitPane();
+
+        // Cluster modal -> Cloud Burst tab -> Audit Log tab
+        window.activeClusterModalTab = 'burst';
+        await fetchAndShowAgents();
+        await wait(300);
+        const burstPane = document.getElementById('ops-pane-burst');
+        assert(burstPane && !burstPane.classList.contains('hidden'), 'Cloud Burst tab visible');
+        assert(burstPane.textContent.includes('Cloud GPU Burst Templates'), 'Cloud Burst heading rendered');
+
+        switchClusterModalTab('audit');
+        await wait(350);
+        const auditPane = document.getElementById('ops-pane-audit');
+        assert(auditPane && !auditPane.classList.contains('hidden'), 'Audit Log tab visible');
+        assert(auditPane.textContent.includes('Hash Chain Intact'), 'Audit chain verification banner rendered');
+
+        const closeBtn = document.querySelector('.modal-overlay .modal-close');
+        if (closeBtn) closeBtn.click();
+    });
+
     const passed = results.filter(r => r.status === 'PASS').length;
     const failed = results.filter(r => r.status === 'FAIL').length;
     return { total: results.length, passed, failed, results };
