@@ -46,6 +46,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now computefabric-worker
 ```
 
+## Native TLS / mTLS Security
+
+```bash
+# Connect securely to a TLS/mTLS Head (or listen over wss:// in server mode)
+computefabric-agent run --mode server --listen-port 8765 \
+  --tls-ca ./pki/ca.crt --tls-cert ./pki/worker.crt --tls-key ./pki/worker.key --mtls \
+  --token "<YOUR_CLUSTER_TOKEN>" --name "aws-gpu-01"
+```
+
 ## License
 
 Apache License 2.0
