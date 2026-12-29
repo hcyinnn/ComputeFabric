@@ -318,6 +318,22 @@ print("AGENT_SERIALIZE_ROUNDTRIP_OK")
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("AGENT_SERIALIZE_ROUNDTRIP_OK", res.stdout)
 
+    def test_workspace_read_file_truncates_oversized_text(self):
+        from workspace_manager import WorkspaceManager
+
+        tmp_ws = tempfile.mkdtemp(prefix="cf-ws-trunc-")
+        try:
+            wm = WorkspaceManager(tmp_ws)
+            big_path = os.path.join(tmp_ws, "big.log")
+            with open(big_path, "wb") as fh:
+                fh.write(b"A" * 4096)
+            res = wm.read_file("big.log", max_text_bytes=1024)
+            self.assertTrue(res["truncated"])
+            self.assertEqual(len(res["content"]), 1024)
+            self.assertEqual(res["size"], 4096)
+        finally:
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+
     def test_checkpoint_path_traversal_blocked(self):
         from workspace_manager import WorkspaceManager
 

@@ -270,7 +270,22 @@ function renderRichOutputBundles(outputArea, richOutputs) {
             wrapper.className = 'output-rich output-latex';
             if (typeof katex !== 'undefined') {
                 try {
-                    wrapper.innerHTML = katex.renderToString(tex, { displayMode: true, throwOnError: false });
+                    const rendered = katex.renderToString(tex, {
+                        displayMode: true,
+                        throwOnError: false,
+                        strict: false,
+                        trust: false,
+                    });
+                    wrapper.innerHTML = typeof DOMPurify !== 'undefined'
+                        ? DOMPurify.sanitize(rendered, {
+                            ADD_TAGS: [
+                                'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'msubsup',
+                                'mfrac', 'msqrt', 'mroot', 'mtext', 'mspace', 'mtable', 'mtr', 'mtd',
+                                'mover', 'munder', 'munderover', 'mpadded', 'mphantom', 'mstyle', 'annotation',
+                            ],
+                            ADD_ATTR: ['encoding', 'mathvariant', 'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'aria-hidden'],
+                        })
+                        : rendered;
                 } catch {
                     wrapper.textContent = tex;
                 }

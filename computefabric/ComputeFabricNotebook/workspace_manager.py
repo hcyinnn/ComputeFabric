@@ -203,7 +203,7 @@ class WorkspaceManager:
             r.pop("_score", None)
         return {"root": self.root, "query": query, "files": results[:limit]}
 
-    def read_file(self, rel_path: str):
+    def read_file(self, rel_path: str, max_text_bytes: int = 8 * 1024 * 1024, max_image_bytes: int = 16 * 1024 * 1024):
         target = self._safe_path(rel_path)
         if not os.path.isfile(target):
             raise FileNotFoundError(f"File not found: {rel_path}")
@@ -213,6 +213,8 @@ class WorkspaceManager:
         mime, _ = mimetypes.guess_type(target)
 
         if ext in IMAGE_EXTENSIONS and ext != ".svg":
+            if size > max_image_bytes:
+                raise ValueError(f"Image exceeds preview limit ({size // (1024 * 1024)} MB > {max_image_bytes // (1024 * 1024)} MB)")
             with open(target, "rb") as fh:
                 b64 = base64.b64encode(fh.read()).decode("ascii")
             return {
@@ -225,8 +227,10 @@ class WorkspaceManager:
                 "content": b64,
             }
 
-        with open(target, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+        truncated = size > max_text_bytes
+        with open(target, "rb") as fh:
+            raw_chunk = fh.read(max_text_bytes)
+        text = raw_chunk.decode("utf-8", errors="replace")
         return {
             "name": name,
             "path": self._to_rel(target),
@@ -234,6 +238,7 @@ class WorkspaceManager:
             "mime": mime or "text/plain",
             "encoding": "utf-8",
             "size": size,
+            "truncated": truncated,
             "content": text,
         }
 
