@@ -1,0 +1,86 @@
+name: Publish Python (PyPI) & npm Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which package registry to publish to"
+        type: choice
+        required: true
+        default: "both"
+        options:
+          - both
+          - pypi
+          - npm
+      dry_run:
+        description: "Build & validate packages without uploading to registries"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish-pypi:
+    name: Build & Publish computefabric-cloud (PyPI)
+    if: inputs.target == 'both' || inputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Build wheel & sdist and validate metadata
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build computefabric --outdir dist-pypi
+          twine check dist-pypi/*
+
+      - name: Upload to PyPI
+        if: inputs.dry_run == false
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [[ -z "$TWINE_PASSWORD" ]]; then
+            echo "Error: PYPI_API_TOKEN repository secret is not configured." >&2
+            exit 1
+          fi
+          twine upload dist-pypi/*
+
+  publish-npm:
+    name: Build & Publish computefabric-agent (npm)
+    if: inputs.target == 'both' || inputs.target == 'npm'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Validate npm package & tarball
+        run: |
+          node --check computefabric/packages/computefabric-agent/bin/computefabric-agent.js
+          cd computefabric/packages/computefabric-agent
+          npm pack --dry-run
+
+      - name: Publish to npm registry
+        if: inputs.dry_run == false
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "Error: NPM_TOKEN repository secret is not configured." >&2
+            exit 1
+          fi
+          cd computefabric/packages/computefabric-agent
+          npm publish --access public

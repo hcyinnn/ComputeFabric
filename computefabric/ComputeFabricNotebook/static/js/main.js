@@ -1817,12 +1817,22 @@ function toggleCloudBulkMode(isBulk) {
 function toggleCloudHookProvider(provider, prefix = 'cloud') {
     const awsEl = document.getElementById(`${prefix}-hook-aws-fields`);
     const customEl = document.getElementById(`${prefix}-hook-custom-fields`);
+    const gpuCloudEl = document.getElementById(`${prefix}-hook-gpucloud-fields`);
     if (awsEl) awsEl.classList.toggle('hidden', provider !== 'aws-ec2');
     if (customEl) customEl.classList.toggle('hidden', provider !== 'custom');
+    if (gpuCloudEl) gpuCloudEl.classList.toggle('hidden', provider !== 'runpod' && provider !== 'vastai');
 }
 
 function readCloudHooksForm(prefix = 'cloud') {
     const provider = document.getElementById(`${prefix}-hook-provider`)?.value || 'none';
+    const idleRaw = document.getElementById(`${prefix}-hook-idle-min`)?.value;
+    const idleShutdownMinutes = idleRaw !== undefined && String(idleRaw).trim() !== '' ? Math.max(0, Number(idleRaw) || 0) : 0;
+    const stopAction = document.getElementById(`${prefix}-hook-stop-action`)?.value || 'stop-instance';
+    const baseExtra = {
+        ...(idleShutdownMinutes > 0 ? { idleShutdownMinutes } : { idleShutdownMinutes: 0 }),
+        ...(stopAction ? { stopAction } : {}),
+    };
+
     if (provider === 'aws-ec2') {
         return {
             provider: 'aws-ec2',
@@ -1830,6 +1840,15 @@ function readCloudHooksForm(prefix = 'cloud') {
             region: document.getElementById(`${prefix}-hook-region`)?.value?.trim() || '',
             securityGroupId: document.getElementById(`${prefix}-hook-sg-id`)?.value?.trim() || '',
             wsPort: Number(document.getElementById(`${prefix}-hook-port`)?.value || 8765) || 8765,
+            ...baseExtra,
+        };
+    }
+    if (provider === 'runpod' || provider === 'vastai') {
+        return {
+            provider,
+            providerId: document.getElementById(`${prefix}-hook-provider-id`)?.value?.trim() || '',
+            wsPort: Number(document.getElementById(`${prefix}-hook-port`)?.value || 8765) || 8765,
+            ...baseExtra,
         };
     }
     if (provider === 'custom') {
@@ -1837,10 +1856,12 @@ function readCloudHooksForm(prefix = 'cloud') {
             provider: 'custom',
             resolveCmd: document.getElementById(`${prefix}-hook-resolve-cmd`)?.value?.trim() || '',
             preConnectCmd: document.getElementById(`${prefix}-hook-preconnect-cmd`)?.value?.trim() || '',
+            stopCmd: document.getElementById(`${prefix}-hook-stop-cmd`)?.value?.trim() || '',
             wsPort: Number(document.getElementById(`${prefix}-hook-port`)?.value || 8765) || 8765,
+            ...baseExtra,
         };
     }
-    return { provider: 'none' };
+    return { provider: 'none', ...baseExtra };
 }
 
 async function copyCloudCommand(text) {
@@ -1968,11 +1989,13 @@ function openCloudHooksModal(cloudId) {
                     <input type="text" id="edit-cloud-url" class="cloud-input" value="${escapeHtml(cloud.wsUrl || '')}" placeholder="ws://cloud-ip:8765" />
                 </div>
                 <div class="wb-save-field">
-                    <label class="form-label">Auto-Reconnect Hook Provider (Zero-Account / Free)</label>
+                    <label class="form-label">Auto-Reconnect &amp; Lifecycle Provider</label>
                     <select id="edit-hook-provider" class="cloud-input" onchange="toggleCloudHookProvider(this.value, 'edit')">
                         <option value="none" ${provider === 'none' ? 'selected' : ''}>None (Static URL)</option>
-                        <option value="aws-ec2" ${provider === 'aws-ec2' ? 'selected' : ''}>AWS EC2 (Resolve IP by Instance ID via AWS CLI)</option>
-                        <option value="custom" ${provider === 'custom' ? 'selected' : ''}>Custom Shell Hook (Resolve Command)</option>
+                        <option value="aws-ec2" ${provider === 'aws-ec2' ? 'selected' : ''}>AWS EC2 (Resolve IP &amp; Stop/Terminate via AWS CLI)</option>
+                        <option value="runpod" ${provider === 'runpod' ? 'selected' : ''}>RunPod (API Stop/Terminate via RUNPOD_API_KEY)</option>
+                        <option value="vastai" ${provider === 'vastai' ? 'selected' : ''}>Vast.ai (API Stop/Destroy via VAST_API_KEY)</option>
+                        <option value="custom" ${provider === 'custom' ? 'selected' : ''}>Custom Shell Hook (Resolve / Stop Command)</option>
                     </select>
                 </div>
                 <div id="edit-hook-aws-fields" class="cloud-hook-grid ${provider === 'aws-ec2' ? '' : 'hidden'}">
@@ -1981,9 +2004,28 @@ function openCloudHooksModal(cloudId) {
                     <input type="text" id="edit-hook-sg-id" class="cloud-input" value="${escapeHtml(h.securityGroupId || '')}" placeholder="Security Group ID (optional, auto-allow Head IP)" />
                     <input type="number" id="edit-hook-port" class="cloud-input" value="${escapeHtml(String(h.wsPort || 8765))}" placeholder="Worker Port (8765)" />
                 </div>
+                <div id="edit-hook-gpucloud-fields" class="cloud-hook-grid ${(provider === 'runpod' || provider === 'vastai') ? '' : 'hidden'}">
+                    <input type="text" id="edit-hook-provider-id" class="cloud-input cloud-hook-full" value="${escapeHtml(h.providerId || '')}" placeholder="RunPod Pod ID or Vast.ai Instance ID" />
+                </div>
                 <div id="edit-hook-custom-fields" class="cloud-hook-grid ${provider === 'custom' ? '' : 'hidden'}">
                     <input type="text" id="edit-hook-resolve-cmd" class="cloud-input cloud-hook-full" value="${escapeHtml(h.resolveCmd || '')}" placeholder="Resolve command (prints new IP or ws://... to stdout)" />
                     <input type="text" id="edit-hook-preconnect-cmd" class="cloud-input cloud-hook-full" value="${escapeHtml(h.preConnectCmd || '')}" placeholder="Pre-connect command (optional, e.g. firewall sync or ssh -R)" />
+                    <input type="text" id="edit-hook-stop-cmd" class="cloud-input cloud-hook-full" value="${escapeHtml(h.stopCmd || '')}" placeholder="Stop command (optional, executed on idle auto-stop)" />
+                </div>
+                <div class="cloud-hook-grid" style="margin-top:8px;">
+                    <div class="wb-save-field">
+                        <label class="form-label">Idle Auto-Stop (minutes, 0 = off)</label>
+                        <input type="number" id="edit-hook-idle-min" class="cloud-input" min="0" max="1440" value="${escapeHtml(String(h.idleShutdownMinutes || 0))}" placeholder="0 (disabled)" />
+                    </div>
+                    <div class="wb-save-field">
+                        <label class="form-label">Stop Action</label>
+                        <select id="edit-hook-stop-action" class="cloud-input">
+                            <option value="stop-instance" ${(h.stopAction || 'stop-instance') === 'stop-instance' ? 'selected' : ''}>Stop Instance / Pod</option>
+                            <option value="terminate-instance" ${h.stopAction === 'terminate-instance' ? 'selected' : ''}>Terminate / Destroy</option>
+                            <option value="custom-stop" ${h.stopAction === 'custom-stop' ? 'selected' : ''}>Custom Stop Command</option>
+                            <option value="none" ${h.stopAction === 'none' ? 'selected' : ''}>Disconnect Only</option>
+                        </select>
+                    </div>
                 </div>
                 ${h.lastHookResult ? `<div class="cloud-hook-status">Last hook: ${escapeHtml(h.lastHookResult)}</div>` : ''}
                 <div class="wb-modal-footer">

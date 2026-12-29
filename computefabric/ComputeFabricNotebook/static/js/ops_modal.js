@@ -613,6 +613,13 @@ function renderSystemsTab() {
                 <div class="ops-form-row">
                     <input type="text" id="ops-param-name" class="cloud-input" placeholder="Parameter name (e.g. HF_TOKEN)" />
                     <input type="text" id="ops-param-value" class="cloud-input ops-flex-1" placeholder="Value" />
+                    <input type="text" id="ops-param-scope" class="cloud-input" list="ops-param-scope-presets" value="global" style="max-width:155px;" placeholder="Scope (global, head-only, tag:...)" title="Access scope: global, head-only, tag:&lt;tag&gt;, or node:&lt;nodeId&gt;" />
+                    <datalist id="ops-param-scope-presets">
+                        <option value="global"></option>
+                        <option value="head-only"></option>
+                        <option value="tag:prod-gpu"></option>
+                        <option value="node:"></option>
+                    </datalist>
                     <label class="ops-checkbox-label" title="Encrypt at rest with AES-256-GCM">
                         <input type="checkbox" id="ops-param-secret" checked />
                         <span>Secret</span>
@@ -734,6 +741,7 @@ async function opsSaveParam(event) {
     event.preventDefault();
     const name = (document.getElementById('ops-param-name')?.value || '').trim();
     const value = document.getElementById('ops-param-value')?.value ?? '';
+    const scope = (document.getElementById('ops-param-scope')?.value || 'global').trim() || 'global';
     const isSecret = Boolean(document.getElementById('ops-param-secret')?.checked);
     if (!name) {
         opsToast('Parameter name is required', 'warning');
@@ -743,7 +751,7 @@ async function opsSaveParam(event) {
         const { ok, data } = await opsFetchJson('/api/ssm/params', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, value, isSecret, scope: 'global' }),
+            body: JSON.stringify({ name, value, isSecret, scope }),
         });
         if (!ok) throw new Error(data.error || 'Failed to save parameter');
         delete opsState.revealedParams[name];

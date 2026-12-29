@@ -2160,3 +2160,101 @@ function exportExperimentsCsv() {
     const expId = (filterEl && filterEl.value) ? filterEl.value : 'all';
     window.location.href = `/api/experiments/${encodeURIComponent(expId)}/export?format=csv`;
 }
+
+async function openExperimentComparisonSplit() {
+    const filterEl = document.getElementById('experiments-filter-select');
+    const selectedExp = filterEl ? filterEl.value : '';
+    try {
+        const res = await fetch(`/api/runs${selectedExp ? `?experiment=${encodeURIComponent(selectedExp)}` : ''}`);
+        const data = await res.json();
+        const runs = (data.runs || []).slice(0, 8);
+        if (runs.length === 0) {
+            showToast('No experiment runs to compare yet', 'info');
+            return;
+        }
+
+        const palette = ['#2563eb', '#16a34a', '#dc2626', '#9333ea', '#ea580c', '#0891b2', '#ca8a04', '#db2777'];
+        const allMetricKeys = Array.from(new Set(runs.flatMap(r => Object.keys(r.metricHistory || {}))));
+        const allParamKeys = Array.from(new Set(runs.flatMap(r => Object.keys(r.params || {})))).sort();
+
+        const chartsHtml = allMetricKeys.map(mKey => {
+            const series = runs
+                .map((r, idx) => ({ name: r.name || r.id, color: palette[idx % palette.length], pts: (r.metricHistory || {})[mKey] || [] }))
+                .filter(s => s.pts.length >= 2);
+            if (!series.length) return '';
+            const allVals = series.flatMap(s => s.pts.map(p => Number(p.value)));
+            const allSteps = series.flatMap(s => s.pts.map(p => Number(p.step)));
+            const minV = Math.min(...allVals);
+            const maxV = Math.max(...allVals);
+            const spanV = maxV - minV || 1;
+            const minS = Math.min(...allSteps);
+            const maxS = Math.max(...allSteps);
+            const spanS = maxS - minS || 1;
+            const w = 360;
+            const h = 110;
+            const linesSvg = series.map(s => {
+                const coords = s.pts.map(p => {
+                    const x = 8 + ((Number(p.step) - minS) / spanS) * (w - 16);
+                    const y = h - 8 - ((Number(p.value) - minV) / spanV) * (h - 16);
+                    return `${x.toFixed(1)},${y.toFixed(1)}`;
+                }).join(' ');
+                return `<polyline fill="none" stroke="${s.color}" stroke-width="2" points="${coords}"/>`;
+            }).join('');
+            const legend = series.map(s =>
+                `<span style="display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:11px;"><span style="width:8px;height:8px;border-radius:50%;background:${s.color};display:inline-block;"></span>${escapeHtml(s.name)}</span>`
+            ).join('');
+            return `
+                <div style="margin-bottom:16px;padding:10px;border:1px solid var(--border-color, #e5e7eb);border-radius:8px;">
+                    <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;">
+                        <strong>${escapeHtml(mKey)}</strong>
+                        <span style="opacity:0.7;">range: ${escapeHtml(minV.toFixed(4))} – ${escapeHtml(maxV.toFixed(4))}</span>
+                    </div>
+                    <svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;background:var(--bg-subtle, rgba(0,0,0,0.02));border-radius:4px;">${linesSvg}</svg>
+                    <div style="margin-top:6px;display:flex;flex-wrap:wrap;">${legend}</div>
+                </div>
+            `;
+        }).join('');
+
+        const headerCols = [
+            'Run',
+            'Status',
+            ...allParamKeys.map(k => `p:${k}`),
+            ...allMetricKeys.map(k => `m:${k}`),
+        ].map(h => `<th style="text-align:left;padding:5px 8px;border-bottom:1px solid var(--border-color, #e5e7eb);">${escapeHtml(h)}</th>`).join('');
+
+        const tableRows = runs.map((r, idx) => {
+            const color = palette[idx % palette.length];
+            const cells = [
+                `<span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:8px;height:8px;border-radius:50%;background:${color};display:inline-block;"></span>${escapeHtml(r.name || r.id)}</span>`,
+                escapeHtml(r.status),
+                ...allParamKeys.map(k => escapeHtml(r.params?.[k] ?? '—')),
+                ...allMetricKeys.map(k => r.metrics?.[k] !== undefined ? escapeHtml(Number(r.metrics[k]).toFixed(4)) : '—'),
+            ].map(c => `<td style="padding:5px 8px;border-bottom:1px solid var(--border-color, #eee);">${c}</td>`).join('');
+            return `<tr>${cells}</tr>`;
+        }).join('');
+
+        const pane = document.getElementById('split-pane-container');
+        if (pane) {
+            splitPaneOpen = true;
+            pane.classList.remove('hidden');
+            pane.innerHTML = `
+                <div class="split-pane-header">
+                    <span>Experiment Comparison (${runs.length} runs)</span>
+                    <button type="button" class="mini-icon-btn" onclick="closeSplitPane()" title="Close">&times;</button>
+                </div>
+                <div class="split-pane-body" style="padding:14px;overflow:auto;">
+                    ${chartsHtml || '<div class="sidebar-empty">Log 2+ steps per metric to plot comparison curves.</div>'}
+                    <h4 style="margin:10px 0 6px;">Run Summary Table</h4>
+                    <div style="overflow:auto;">
+                        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                            <thead><tr>${headerCols}</tr></thead>
+                            <tbody>${tableRows}</tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }
+    } catch (err) {
+        showToast(err.message || 'Comparison failed', 'error');
+    }
+}

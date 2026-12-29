@@ -4161,14 +4161,19 @@ async function startServer() {
   }
 }
 
-process.on('SIGINT', () => {
-  store.close();
+function gracefulShutdown() {
+  clearInterval(idleMonitorTimer);
+  for (const t of cloudReconnectTimers.values()) clearTimeout(t);
+  cloudReconnectTimers.clear();
+  try {
+    store.close();
+  } catch {
+    // ignore
+  }
   process.exit(0);
-});
+}
 
-process.on('SIGTERM', () => {
-  store.close();
-  process.exit(0);
-});
+process.on('SIGINT', gracefulShutdown);
+process.on('SIGTERM', gracefulShutdown);
 
 startServer();

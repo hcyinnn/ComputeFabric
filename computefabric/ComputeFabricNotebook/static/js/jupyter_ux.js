@@ -918,6 +918,10 @@ function getCommandPaletteCommands() {
         { name: 'Toggle Line Numbers', shortcut: 'L', run: () => toggleLineNumbers() },
         { name: 'Switch Color Theme (Dark / Light)', shortcut: '', run: () => toggleTheme() },
         { name: 'Inspect Cluster Workers', shortcut: '', run: () => fetchAndShowAgents() },
+        { name: 'Open Security Audit Log & Verify Chain', shortcut: '', run: () => { window.activeClusterModalTab = 'audit'; fetchAndShowAgents(); } },
+        { name: 'Open Experiments & Metrics Sidebar', shortcut: '', run: () => typeof openSidebarPanel === 'function' && openSidebarPanel('experiments') },
+        { name: 'Compare Experiment Runs (Overlay Charts)', shortcut: '', run: () => typeof openExperimentComparisonSplit === 'function' && openExperimentComparisonSplit() },
+        { name: 'Export Experiments to CSV', shortcut: '', run: () => typeof exportExperimentsCsv === 'function' && exportExperimentsCsv() },
         { name: 'Open Workspace Folder…', shortcut: '', run: () => typeof promptSwitchWorkspaceRoot === 'function' && promptSwitchWorkspaceRoot() },
         { name: 'Shut Down Local Server', shortcut: '', run: () => typeof actionShutdownServer === 'function' && actionShutdownServer() },
     ];
