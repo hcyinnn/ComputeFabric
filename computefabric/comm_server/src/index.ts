@@ -22,6 +22,7 @@ import {
   summarizeHooksForUi,
 } from './hooks/cloudHooks';
 import { buildCloudBurstBootstrapScript } from './cloud/burstProviders';
+import { createHttpOrHttpsServer } from './security/tls';
 
 dotenv.config();
 
@@ -116,7 +117,8 @@ const app = express();
 const largeJson = express.json({ limit: '16mb' });
 app.use(['/execute', '/distribute/batch', '/vars/batch', '/patch/apply'], largeJson);
 app.use(express.json({ limit: '2mb' }));
-const server = http.createServer(app);
+const serverBundle = createHttpOrHttpsServer(app);
+const server = serverBundle.server;
 const wss = new WebSocket.Server({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
 function normalizeOriginHost(hostname: string, port: string, protocol: string): { hostname: string; port: string } {
@@ -2242,6 +2244,15 @@ function attachSocketHandlers(
             Boolean(CLUSTER_TOKEN && safeTokenEquals(data.token, CLUSTER_TOKEN)) &&
             (isLoopbackIp(remoteIp) || allowRemoteNotebook);
           if (!isLocalTrustedNotebook) {
+            store.appendAuditEvent({
+              actor: String(data.nodeId || remoteIp),
+              role: 'untrusted',
+              action: 'worker_role_rejected',
+              targetNode: String(data.nodeId || ''),
+              resource: 'role:notebook',
+              outcome: 'denied',
+              details: { remoteIp, origin },
+            });
             ws.send(
               JSON.stringify({
                 type: 'auth_error',
@@ -2346,6 +2357,15 @@ function attachSocketHandlers(
         console.log(
           `Node registered [${role}/${nodeOrigin}]: ${regNodeId} (${nodes[regNodeId]!.nodeName}) @ ${remoteIp}`
         );
+        store.appendAuditEvent({
+          actor: regNodeId,
+          role,
+          action: 'worker_registered',
+          targetNode: regNodeId,
+          resource: nodeOrigin,
+          outcome: 'ok',
+          details: { nodeName: resolvedName, remoteIp },
+        });
 
         if (role === 'notebook' && data.freshSession === true) {
           globalImports.clear();
@@ -2586,6 +2606,66 @@ function attachSocketHandlers(
                   dataB64: buf ? buf.toString('base64') : '',
                 });
               }
+            } else if (action === 'get_param') {
+              const paramName = String(rpcPayload.name || '').trim();
+              const param = paramName ? store.getParameterValue(paramName) : null;
+              if (!param) {
+                reply({ status: 'not_found', found: false, name: paramName, value: null });
+                return;
+              }
+              const scope = String(param.scope || 'global').trim();
+              const nodeTags = store.getNodeTags(senderNodeId);
+              let allowed = false;
+              let denyReason = '';
+              if (scope === 'head-only') {
+                allowed = false;
+                denyReason = 'Parameter scope is head-only';
+              } else if (scope.startsWith('node:')) {
+                const requiredNode = scope.slice(5).trim();
+                allowed = senderNodeId === requiredNode;
+                if (!allowed) denyReason = `Parameter restricted to node '${requiredNode}'`;
+              } else if (scope.startsWith('tag:')) {
+                const requiredTag = scope.slice(4).trim();
+                allowed = nodeTags.includes(requiredTag);
+                if (!allowed) denyReason = `Parameter restricted to workers with tag '${requiredTag}'`;
+              } else {
+                // global scope: allowed for LAN workers, or cloud workers only if CF_ALLOW_CLOUD_RPC=true
+                allowed = !isCloudCaller || allowCloudRpc;
+                if (!allowed) {
+                  denyReason =
+                    "Global parameter read is disabled for isolated cloud workers (assign scope 'tag:<tag>' or 'node:<id>', or set CF_ALLOW_CLOUD_RPC=true).";
+                }
+              }
+
+              if (!allowed) {
+                store.appendAuditEvent({
+                  actor: senderNodeId,
+                  role: isCloudCaller ? 'cloud-worker' : 'lan-worker',
+                  action: 'param_read_denied',
+                  targetNode: senderNodeId,
+                  resource: `param:${paramName}`,
+                  outcome: 'denied',
+                  details: { scope, reason: denyReason },
+                });
+                reply({ error: denyReason }, 403);
+                return;
+              }
+
+              store.appendAuditEvent({
+                actor: senderNodeId,
+                role: isCloudCaller ? 'cloud-worker' : 'lan-worker',
+                action: 'param_read_rpc',
+                targetNode: senderNodeId,
+                resource: `param:${paramName}`,
+                outcome: 'ok',
+                details: { scope, isSecret: param.isSecret },
+              });
+              reply({
+                status: 'found',
+                found: true,
+                name: paramName,
+                value: param.value,
+              });
             } else if (isCloudCaller && !allowCloudRpc) {
               reply(
                 {
@@ -2600,15 +2680,6 @@ function attachSocketHandlers(
             } else if (action === 'distribute_batch') {
               const out = await executeBatchRequest(rpcPayload);
               reply(out.body, out.statusCode);
-            } else if (action === 'get_param') {
-              const paramName = String(rpcPayload.name || '').trim();
-              const param = paramName ? store.getParameterValue(paramName) : null;
-              reply({
-                status: param ? 'found' : 'not_found',
-                found: Boolean(param),
-                name: paramName,
-                value: param ? param.value : null,
-              });
             } else {
               reply({ error: `Unknown cf_rpc action: ${action}` }, 400);
             }
@@ -3276,6 +3347,15 @@ app.post('/ssm/command', authMiddleware, async (req: Request, res: Response) => 
       finishedAt,
     };
     store.saveSsmCommand(record);
+    store.appendAuditEvent({
+      actor: 'head-admin',
+      role: 'admin',
+      action: 'ssm_command',
+      targetNode: record.target,
+      resource: `ssm:${cmdId}`,
+      outcome: status,
+      details: { mode, targetCount: results.length },
+    });
     res.json({ status: 'success', command: record });
   } catch (err: any) {
     res.status(500).json({ status: 'error', error: String(err?.message || err) });
@@ -3304,6 +3384,14 @@ app.post('/ssm/params', authMiddleware, (req: Request, res: Response) => {
     isSecret: Boolean(req.body?.isSecret),
     scope: String(req.body?.scope || 'global'),
     description: String(req.body?.description || ''),
+  });
+  store.appendAuditEvent({
+    actor: 'head-admin',
+    role: 'admin',
+    action: 'param_upserted',
+    resource: `param:${name}`,
+    outcome: 'ok',
+    details: { isSecret: Boolean(req.body?.isSecret), scope: String(req.body?.scope || 'global') },
   });
   res.json({ status: 'success', params: store.listParameters(false) });
 });
@@ -3729,6 +3817,15 @@ async function stopCloudNodeNow(cloudId: string, reason: 'idle' | 'manual') {
     status: outcome.ok ? 'stopped' : 'error',
     lastError: outcome.ok ? null : outcome.message,
   });
+  store.appendAuditEvent({
+    actor: reason === 'idle' ? 'idle-monitor' : 'head-admin',
+    role: 'system',
+    action: 'cloud_node_stopped',
+    targetNode: rec.nodeId || cloudId,
+    resource: `cloud:${cloudId}`,
+    outcome: outcome.ok ? 'ok' : 'error',
+    details: { reason, stopAction: outcome.action, message: outcome.message },
+  });
   broadcastToBrowsers({
     type: 'cluster_updated',
     reason: reason === 'idle' ? 'cloud_idle_stopped' : 'cloud_manual_stopped',
@@ -3895,6 +3992,25 @@ app.post('/cloud-burst/trigger', authMiddleware, async (req: Request, res: Respo
   } catch (err: any) {
     res.status(500).json({ status: 'error', error: String(err?.message || err) });
   }
+});
+
+// ── Tamper-Evident Audit Log REST & SIEM Export API ──────────────────────────
+app.get('/audit/events', authMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 1000);
+  const action = req.query.action ? String(req.query.action).trim() : undefined;
+  res.json({ status: 'success', events: store.listAuditEvents(limit, action) });
+});
+
+app.get('/audit/verify', authMiddleware, (_req: Request, res: Response) => {
+  const verification = store.verifyAuditChain();
+  res.status(verification.valid ? 200 : 409).json({ status: verification.valid ? 'valid' : 'tampered', ...verification });
+});
+
+app.get('/audit/export.jsonl', authMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 1000), 1), 10000);
+  const events = store.listAuditEvents(limit).reverse();
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.send(events.map((e) => JSON.stringify(e)).join('\n') + (events.length ? '\n' : ''));
 });
 
 function startLanDiscoveryBeacon() {

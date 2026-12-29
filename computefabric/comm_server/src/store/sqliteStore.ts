@@ -283,6 +283,19 @@ export class SqliteStateStore {
         idle_shutdown_minutes INTEGER NOT NULL DEFAULT 15,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS audit_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_node TEXT DEFAULT '',
+        resource TEXT DEFAULT '',
+        outcome TEXT NOT NULL DEFAULT 'ok',
+        details_json TEXT DEFAULT '{}',
+        prev_hash TEXT NOT NULL,
+        entry_hash TEXT NOT NULL
+      );
     `);
 
     // Safe schema migration for existing databases missing cloud_nodes.hooks_json
@@ -1447,6 +1460,138 @@ export class SqliteStateStore {
   deleteBurstTemplate(id: string): boolean {
     const res = this.db.prepare('DELETE FROM cloud_burst_templates WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ── Tamper-Evident Hash-Chained Audit Log ────────────────────────────────
+
+  private computeAuditHash(
+    prevHash: string,
+    ts: number,
+    actor: string,
+    role: string,
+    action: string,
+    targetNode: string,
+    resource: string,
+    outcome: string,
+    detailsJson: string
+  ): string {
+    return crypto
+      .createHash('sha256')
+      .update(
+        `${prevHash}|${ts}|${actor}|${role}|${action}|${targetNode}|${resource}|${outcome}|${detailsJson}`
+      )
+      .digest('hex');
+  }
+
+  appendAuditEvent(input: {
+    actor: string;
+    role: string;
+    action: string;
+    targetNode?: string;
+    resource?: string;
+    outcome?: string;
+    details?: Record<string, any>;
+  }) {
+    const last = this.db
+      .prepare('SELECT entry_hash FROM audit_events ORDER BY seq DESC LIMIT 1')
+      .get() as { entry_hash?: string } | undefined;
+    const prevHash = last?.entry_hash || 'GENESIS';
+    const ts = Date.now();
+    const actor = String(input.actor || 'system');
+    const role = String(input.role || 'system');
+    const action = String(input.action || 'unknown');
+    const targetNode = String(input.targetNode || '');
+    const resource = String(input.resource || '');
+    const outcome = String(input.outcome || 'ok');
+    const detailsJson = JSON.stringify(input.details || {});
+    const entryHash = this.computeAuditHash(
+      prevHash,
+      ts,
+      actor,
+      role,
+      action,
+      targetNode,
+      resource,
+      outcome,
+      detailsJson
+    );
+    const res = this.db
+      .prepare(
+        `INSERT INTO audit_events
+         (ts, actor, role, action, target_node, resource, outcome, details_json, prev_hash, entry_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(ts, actor, role, action, targetNode, resource, outcome, detailsJson, prevHash, entryHash);
+    return {
+      seq: Number(res.lastInsertRowid),
+      ts,
+      actor,
+      role,
+      action,
+      targetNode,
+      resource,
+      outcome,
+      details: input.details || {},
+      prevHash,
+      entryHash,
+    };
+  }
+
+  listAuditEvents(limit = 100, actionFilter?: string) {
+    const rows = actionFilter
+      ? (this.db
+          .prepare('SELECT * FROM audit_events WHERE action = ? ORDER BY seq DESC LIMIT ?')
+          .all(actionFilter, limit) as Array<any>)
+      : (this.db.prepare('SELECT * FROM audit_events ORDER BY seq DESC LIMIT ?').all(limit) as Array<any>);
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      ts: Number(r.ts),
+      actor: r.actor,
+      role: r.role,
+      action: r.action,
+      targetNode: r.target_node || '',
+      resource: r.resource || '',
+      outcome: r.outcome || 'ok',
+      details: (() => {
+        try {
+          return JSON.parse(r.details_json || '{}');
+        } catch {
+          return {};
+        }
+      })(),
+      prevHash: r.prev_hash,
+      entryHash: r.entry_hash,
+    }));
+  }
+
+  verifyAuditChain(): { valid: boolean; checked: number; brokenAtSeq: number | null; headHash: string } {
+    const rows = this.db.prepare('SELECT * FROM audit_events ORDER BY seq ASC').all() as Array<any>;
+    let expectedPrev = 'GENESIS';
+    let checked = 0;
+    for (const r of rows) {
+      checked++;
+      const expectedHash = this.computeAuditHash(
+        expectedPrev,
+        Number(r.ts),
+        String(r.actor),
+        String(r.role),
+        String(r.action),
+        String(r.target_node || ''),
+        String(r.resource || ''),
+        String(r.outcome || 'ok'),
+        String(r.details_json || '{}')
+      );
+      if (r.prev_hash !== expectedPrev || r.entry_hash !== expectedHash) {
+        return {
+          valid: false,
+          checked,
+          brokenAtSeq: Number(r.seq),
+          headHash: expectedPrev,
+        };
+      }
+      expectedPrev = r.entry_hash;
+    }
+    return { valid: true, checked, brokenAtSeq: null, headHash: expectedPrev };
   }
 
   close(): void {

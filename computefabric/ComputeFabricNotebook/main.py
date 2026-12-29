@@ -753,17 +753,110 @@ def _is_same_origin(origin_header: str, request_host: str) -> bool:
         return False
 
 
-def _has_valid_header_token() -> bool:
+def _load_rbac_directory():
+    """Build opt-in multi-user RBAC token -> (actor, role) directory (single-user admin by default)."""
+    entries = [("admin", NOTEBOOK_SESSION_TOKEN, "admin")]
+    for idx, tok in enumerate(os.getenv("CF_DEVELOPER_TOKENS", "").split(",")):
+        t = tok.strip()
+        if t:
+            entries.append((f"developer-{idx + 1}", t, "developer"))
+    for idx, tok in enumerate(os.getenv("CF_VIEWER_TOKENS", "").split(",")):
+        t = tok.strip()
+        if t:
+            entries.append((f"viewer-{idx + 1}", t, "viewer"))
+    raw_json = os.getenv("CF_RBAC_USERS", "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for uname, cfg in parsed.items():
+                    if isinstance(cfg, dict) and cfg.get("token"):
+                        role = str(cfg.get("role") or "viewer").strip().lower()
+                        if role not in ("admin", "developer", "viewer"):
+                            role = "viewer"
+                        entries.append((str(uname), str(cfg["token"]).strip(), role))
+        except Exception:
+            pass
+    return entries
+
+
+def _authenticate_token(candidate: str):
+    cand = (candidate or "").strip()
+    if not cand:
+        return None
+    for actor, tok, role in _load_rbac_directory():
+        if tok and hmac.compare_digest(cand, tok):
+            return {"actor": actor, "role": role}
+    return None
+
+
+def _sign_role_cookie(actor: str, role: str) -> str:
+    if actor == "admin" and role == "admin":
+        return CF_SESSION_COOKIE_VALUE
+    payload = f"{actor}:{role}"
+    sig = hmac.new(_SESSION_HMAC_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"v2:{payload}:{sig}"
+
+
+def _verify_session_cookie(cookie_val: str):
+    if not cookie_val:
+        return None
+    if hmac.compare_digest(cookie_val, CF_SESSION_COOKIE_VALUE):
+        return {"actor": "admin", "role": "admin"}
+    if cookie_val.startswith("v2:"):
+        parts = cookie_val.split(":")
+        if len(parts) == 4:
+            _, actor, role, sig = parts
+            if role in ("admin", "developer", "viewer"):
+                expected = hmac.new(
+                    _SESSION_HMAC_KEY, f"{actor}:{role}".encode("utf-8"), hashlib.sha256
+                ).hexdigest()
+                if hmac.compare_digest(sig, expected):
+                    return {"actor": actor, "role": role}
+    return None
+
+
+def _resolve_header_identity():
     auth_header = request.headers.get("Authorization", "")
     bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
     hdr_tok = (request.headers.get("X-CF-Notebook-Token") or "").strip()
-    candidate = hdr_tok or bearer
-    return bool(candidate) and hmac.compare_digest(candidate, NOTEBOOK_SESSION_TOKEN)
+    return _authenticate_token(hdr_tok or bearer)
+
+
+def _has_valid_header_token() -> bool:
+    return _resolve_header_identity() is not None
 
 
 def _has_valid_session_cookie() -> bool:
-    cookie_val = request.cookies.get(CF_SESSION_COOKIE_NAME, "")
-    return bool(cookie_val) and hmac.compare_digest(cookie_val, CF_SESSION_COOKIE_VALUE)
+    return _verify_session_cookie(request.cookies.get(CF_SESSION_COOKIE_NAME, "")) is not None
+
+
+def _check_rbac_authorization(role: str, method: str, path: str) -> bool:
+    if role == "admin":
+        return True
+    if role == "viewer":
+        if method != "GET":
+            return False
+        blocked_viewer_prefixes = ("/api/terminal/", "/api/ssm/params", "/api/fs/")
+        if any(path.startswith(p) for p in blocked_viewer_prefixes):
+            return False
+        return True
+    if role == "developer":
+        admin_only_prefixes = (
+            "/api/ssm/command",
+            "/api/patch/apply",
+            "/api/patch/rollback",
+            "/api/app/shutdown",
+            "/api/nodes/",
+        )
+        if any(path.startswith(p) for p in admin_only_prefixes):
+            return False
+        if path.startswith("/api/cloud-nodes") and method != "GET":
+            return False
+        if path.startswith("/api/ssm/params") and method != "GET":
+            return False
+        return True
+    return False
 
 
 _LOGIN_ATTEMPTS = {}
@@ -784,11 +877,11 @@ def _check_login_rate_limit(client_ip: str) -> bool:
         return True
 
 
-def _set_session_cookie(response):
+def _set_session_cookie(response, actor: str = "admin", role: str = "admin"):
     force_secure = os.getenv("CF_COOKIE_SECURE", "").strip().lower() == "true"
     response.set_cookie(
         CF_SESSION_COOKIE_NAME,
-        CF_SESSION_COOKIE_VALUE,
+        _sign_role_cookie(actor, role),
         httponly=True,
         samesite="Strict",
         secure=request.is_secure or force_secure,
@@ -818,11 +911,26 @@ def _enforce_security_policy():
         return None
 
     # All API routes and /get_version require valid session token or session cookie
-    if _has_valid_header_token():
+    hdr_ident = _resolve_header_identity()
+    if hdr_ident is not None:
+        request.cf_identity = hdr_ident
+        if not _check_rbac_authorization(hdr_ident["role"], request.method, path):
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "error": f"Forbidden: role '{hdr_ident['role']}' is not permitted for {request.method} {path}",
+                    }
+                ),
+                403,
+            )
         return None
 
-    if not _has_valid_session_cookie():
+    cookie_ident = _verify_session_cookie(request.cookies.get(CF_SESSION_COOKIE_NAME, ""))
+    if cookie_ident is None:
         return jsonify({"status": "error", "error": "Unauthorized: valid notebook session required"}), 401
+
+    request.cf_identity = cookie_ident
 
     csrf_hdr = (request.headers.get("X-CF-CSRF") or "").strip()
     needs_csrf = (
@@ -833,6 +941,17 @@ def _enforce_security_policy():
     )
     if needs_csrf and not hmac.compare_digest(csrf_hdr, CF_CSRF_TOKEN):
         return jsonify({"status": "error", "error": "Forbidden: missing or invalid CSRF token"}), 403
+
+    if not _check_rbac_authorization(cookie_ident["role"], request.method, path):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "error": f"Forbidden: role '{cookie_ident['role']}' is not permitted for {request.method} {path}",
+                }
+            ),
+            403,
+        )
 
     return None
 
@@ -888,12 +1007,13 @@ def login():
 
     json_body = request.get_json(silent=True) if request.is_json else None
     submitted = ((json_body or {}).get("token") if json_body is not None else request.form.get("token")) or ""
-    if hmac.compare_digest(submitted.strip(), NOTEBOOK_SESSION_TOKEN):
+    ident = _authenticate_token(submitted)
+    if ident is not None:
         if json_body is not None:
-            resp = jsonify({"status": "ok", "csrfToken": CF_CSRF_TOKEN})
+            resp = jsonify({"status": "ok", "csrfToken": CF_CSRF_TOKEN, "actor": ident["actor"], "role": ident["role"]})
         else:
             resp = redirect("/")
-        return _set_session_cookie(resp)
+        return _set_session_cookie(resp, actor=ident["actor"], role=ident["role"])
 
     if json_body is not None:
         return jsonify({"status": "error", "error": "Invalid session token"}), 401
@@ -1781,6 +1901,39 @@ def api_cloud_burst_bootstrap():
 @app.route("/api/cloud-burst/trigger", methods=["POST"])
 def api_cloud_burst_trigger():
     return _proxy_comm("POST", "/cloud-burst/trigger", json_body=request.get_json(silent=True) or {}, timeout=185)
+
+
+@app.route("/api/auth/whoami", methods=["GET"])
+def api_auth_whoami():
+    ident = getattr(request, "cf_identity", None) or {"actor": "admin", "role": "admin"}
+    return jsonify({"status": "ok", **ident})
+
+
+@app.route("/api/audit/events", methods=["GET"])
+def api_audit_events():
+    params = {"limit": request.args.get("limit", "100")}
+    if request.args.get("action"):
+        params["action"] = request.args.get("action")
+    return _proxy_comm("GET", "/audit/events", params=params)
+
+
+@app.route("/api/audit/verify", methods=["GET"])
+def api_audit_verify():
+    return _proxy_comm("GET", "/audit/verify")
+
+
+@app.route("/api/audit/export.jsonl", methods=["GET"])
+def api_audit_export_jsonl():
+    try:
+        resp = requests.get(
+            f"{COMM_SERVER_URL}/audit/export.jsonl",
+            headers=_comm_headers(),
+            params={"limit": request.args.get("limit", "1000")},
+            timeout=20,
+        )
+        return Response(resp.content, status=resp.status_code, content_type="application/x-ndjson; charset=utf-8")
+    except Exception as e:
+        return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
 
 
 @app.route("/api/ssm/params/value", methods=["GET"])
