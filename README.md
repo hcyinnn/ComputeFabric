@@ -4,19 +4,19 @@
   <p><strong>Pool idle laptops, GPU desktops, and cloud VMs into one distributed Python notebook cluster — without Kubernetes, SSH tunnels, or firewall config.</strong></p>
 
   <p>
-    <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe"><strong>Download Windows Setup (.exe)</strong></a>
+    <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe"><strong>Windows (.exe)</strong></a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-macos-arm64.dmg"><strong>macOS Apple Silicon (.dmg)</strong></a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-linux-x86_64.run"><strong>Linux (.run)</strong></a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="https://computefabric.pages.dev/">Website</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="https://computefabric.pages.dev/docs">Docs</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="#how-it-works">How It Works</a>
+    <a href="#how-computefabric-compares">Compare</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="#quick-start">Quick Start</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="computefabric/architecture.md">Architecture</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="https://github.com/sponsors/sRiSh-JaNa-tech">Sponsor</a>
   </p>
 
   <p>
@@ -94,27 +94,42 @@ Every cell or `cf.map()` chunk is routed by `scoreWorker(node, requireGpu)` base
 
 | Capability | What You Get Out of the Box |
 | :--- | :--- |
-| **One-Click Windows Setup** | Single-file self-contained `ComputeFabric-Setup-win-x64.exe` bundling Python 3.11 & Node.js 22 LTS — zero prerequisites, no admin prompt required. |
-| **Zero-Port LAN Networking** | LAN workers initiate outbound WebSockets only—works behind NAT and laptop firewalls without opening inbound ports. |
-| **Hybrid LAN + Cloud GPUs** | Mix local laptops with remote cloud VMs (`cf-cloud-worker` or unified Docker image) and isolate GPUs per worker (`CUDA_VISIBLE_DEVICES`). |
-| **3 Ways to Parallelize** | `Auto (Cluster)` cell dropdown, `Shift+Click` parallel multi-cell execution, or `cf.map()` / `cf.submit()` / `cf.gather()` in Python. |
-| **Full Jupyter-Class Workbench** | Command/Edit modes, `Tab` autocomplete, breakpoint step debugger, KaTeX, Pandas/HTML/SVG/iframe outputs, split view, integrated terminal, and `.ipynb`/`.py` persistence. |
-| **Native Desktop App or Docker** | Run locally with zero Docker on collision-free ports (`18780`–`18782`) via desktop shortcut, or deploy via Docker Compose. |
-| **Built-in Cluster Operations** | Live hardware telemetry (cgroup CPU/RAM + `nvidia-smi`), node reconnect/remove/block controls, and encrypted Systems Manager parameters (`cf.get_param()`). |
+| **Single-File Desktop Setups (Win / macOS / Linux)** | Self-contained `.exe` (Windows), `.dmg`/`.app` (macOS Apple Silicon & Intel), and `.run`/`.deb` (Linux) bundling Python 3.11 & Node.js 22 LTS — zero prerequisites, no Docker or admin rights needed. |
+| **Zero-Port LAN & Multi-Cloud Pooling** | LAN workers connect outbound over WebSockets (zero inbound ports). Mix local laptops, RTX desktops, and AWS EC2 / RunPod / Vast.ai VMs in one cluster. |
+| **Built-in Experiment Tracking & Blobs** | Local-first SQLite experiment tracking (`cf.start_run`, `log_metric`, `log_artifact`), live SVG metric curves, CSV/MLflow export, and SHA-256 content-addressed blob storage (`cf.put_blob`, `cf.map_parquet`). |
+| **Fault-Tolerant ML & Multi-GPU** | Checkpointed `cf.map(checkpoint_id=...)` that resumes surviving shards after spot preemption, `@cf.remote` zero-cold-start / auto-burst decorator, and `cf.torchrun()` multi-node PyTorch coordination. |
+| **Cloud Idle Auto-Shutdown** | Automatic idle monitoring stops or terminates AWS EC2, RunPod, Vast.ai, or custom cloud VMs after N idle minutes so you never forget a running GPU. |
+| **Compliance-Ready Self-Hosted Controls** | SHA-256 hash-chained tamper-evident audit log (SIEM `.jsonl` export), tag/node-scoped encrypted secrets (`cf.get_param`), opt-in multi-user RBAC (`admin` / `developer` / `viewer`), and built-in TLS/mTLS (`cf-tls init`). |
+
+---
+
+## How ComputeFabric Compares
+
+| Dimension | Databricks / SageMaker / Vertex | Modal / Anyscale | **ComputeFabric** |
+| :--- | :--- | :--- | :--- |
+| **Where compute runs** | Locked to one cloud vendor | Proprietary paid GPU cloud | **Anything you own + any cloud** (laptops + local GPUs + AWS/RunPod/Vast.ai) |
+| **Platform cost** | Cloud VMs + platform/DBU markup | Per-second serverless markup | **$0 platform fee, Apache 2.0, zero accounts** |
+| **Offline & privacy** | Cloud-only | Cloud-only | **100% local-first & offline-capable** |
+| **Setup** | VPCs, IAM, container images | CLI login & image builds | **Single-file `.exe` / `.dmg` / `.run`** (bundles Python + Node) |
+| **Execution model** | Heavy cluster spin-up / batch | Cold-start containers | **Warm stateful kernels + per-cell routing + `@cf.remote` / `cf.map()`** |
 
 ---
 
 ## Quick Start
 
-### 1. Start the Head Computer
+### 1. Start the Head Computer (Single-File Setups — Zero Prerequisites)
 
-**Option A — Windows Single-File Setup (Fastest — Zero Prerequisites):**
-Download and run [**`ComputeFabric-Setup-win-x64.exe`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe).
-It bundles Python 3.11 and Node.js 22 LTS, creates Desktop & Start Menu icons, and launches straight into your browser on collision-free port `18780`.
+| Platform | Direct Download | Notes |
+| :--- | :--- | :--- |
+| **Windows 10/11 (64-bit)** | [**`ComputeFabric-Setup-win-x64.exe`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe) | Per-user wizard, Desktop & Start Menu icons, no UAC prompt |
+| **macOS Apple Silicon (M1–M4)** | [**`ComputeFabric-Setup-macos-arm64.dmg`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-macos-arm64.dmg) | Drag `ComputeFabric.app` to Applications |
+| **macOS Intel (x64)** | [**`ComputeFabric-Setup-macos-x64.dmg`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-macos-x64.dmg) | Drag `ComputeFabric.app` to Applications |
+| **Linux x86_64 (Universal)** | [**`ComputeFabric-Setup-linux-x86_64.run`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-linux-x86_64.run) | `chmod +x` and run — no `sudo`, adds Desktop menu icon |
+| **Ubuntu / Debian** | [**`ComputeFabric-Setup-linux-amd64.deb`**](https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-linux-amd64.deb) | `sudo apt install ./ComputeFabric-Setup-linux-amd64.deb` |
 
-*(To build the Windows Setup `.exe` locally from source with Inno Setup 6 installed: `.\computefabric\installer\windows\build_windows_installer.ps1`.)*
+*(Prefer Docker or running from source?)*
 
-**Option B — Docker Compose (Recommended for quick LAN setup):**
+**Option B — Docker Compose:**
 Copy `.env.example` to `.env`, set a strong shared `CF_CLUSTER_TOKEN`, and start:
 
 ```powershell
@@ -188,22 +203,29 @@ Every notebook kernel comes preloaded with the `cf` distributed runtime:
 # 1. Inspect live CPU, RAM, and GPU capacity across all connected nodes
 cf.cluster_info()
 
-# 2. Fan out a function across the swarm with automatic chunking & failover retries
+# 2. Checkpointed fault-tolerant map (resumes finished shards automatically!)
 def benchmark_shard(x):
     import socket, time
     time.sleep(0.5)
     return (socket.gethostname(), x * x)
 
-results = cf.map(benchmark_shard, range(12))
+results = cf.map(benchmark_shard, range(12), checkpoint_id="bench-v1", resume=True)
 
-# 3. Route GPU-required tasks strictly to NVIDIA worker nodes
-gpu_results = cf.map(train_fold, folds, require_gpu=True)
+# 3. Track experiments, metrics, and binary artifacts locally in SQLite
+with cf.start_run(experiment="resnet-sweep", name="lr-1e-3", params={"lr": 1e-3}) as run:
+    run.log_metrics({"val_loss": 0.21, "val_acc": 0.92}, step=1)
+    run.log_artifact(b"model-weights", name="model.pt")
 
-# 4. Submit independent async tasks and gather results in order
-futures = [cf.submit(benchmark_shard, i) for i in range(6)]
-cf.gather(futures)
+# 4. @cf.remote decorator (zero cold-start on warm nodes, optional cloud GPU burst)
+@cf.remote(require_gpu=True, auto_burst="aws-g5-spot", idle_stop_min=15)
+def finetune(lr):
+    return {"lr": lr, "status": "ok"}
 
-# 5. Pull encrypted secrets stored in ComputeFabric Systems Manager
+# 5. Sharded Parquet/data processing & multi-node PyTorch coordination
+cf.map_parquet("./dataset/*.parquet", lambda path: process_partition(path))
+cf.torchrun(train_ddp_script, nodes="@gpu", nproc_per_node="auto")
+
+# 6. Pull tag- or node-scoped encrypted secrets from Systems Manager
 api_key = cf.get_param("OPENAI_API_KEY")
 ```
 

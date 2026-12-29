@@ -37,6 +37,8 @@ const opsState = {
     revealedParams: {},
     patchTarget: '@all',
     patchCanary: true,
+    auditEvents: [],
+    auditVerification: null,
 };
 
 function opsEsc(s) {
@@ -70,6 +72,7 @@ function renderClusterModalTabsBar(activeTab) {
         { id: 'cluster', label: 'Cluster', icon: OPS_ICONS.cluster },
         { id: 'patch', label: 'Patch Manager', icon: OPS_ICONS.patch },
         { id: 'systems', label: 'Systems Manager', icon: OPS_ICONS.systems },
+        { id: 'audit', label: 'Audit Log', icon: OPS_ICONS.lock },
     ];
     return `
         <div class="ops-modal-tabs" role="tablist" aria-label="Cluster management sections">
@@ -89,10 +92,10 @@ function renderClusterModalTabsBar(activeTab) {
 }
 
 function switchClusterModalTab(tabId) {
-    if (!['cluster', 'patch', 'systems'].includes(tabId)) return;
+    if (!['cluster', 'patch', 'systems', 'audit'].includes(tabId)) return;
     window.activeClusterModalTab = tabId;
 
-    ['cluster', 'patch', 'systems'].forEach(id => {
+    ['cluster', 'patch', 'systems', 'audit'].forEach(id => {
         const btn = document.getElementById(`ops-tab-btn-${id}`);
         const pane = document.getElementById(`ops-pane-${id}`);
         if (btn) {
@@ -106,6 +109,8 @@ function switchClusterModalTab(tabId) {
         loadPatchTabData();
     } else if (tabId === 'systems') {
         loadSystemsTabData();
+    } else if (tabId === 'audit') {
+        loadAuditTabData();
     }
 }
 
@@ -785,4 +790,84 @@ async function opsDeleteParam(name) {
     } catch (err) {
         opsToast(err.message || 'Delete failed', 'error');
     }
+}
+
+// ── Tamper-Evident Audit Log Tab ───────────────────────────────────────────
+
+async function loadAuditTabData() {
+    const pane = document.getElementById('ops-pane-audit');
+    if (pane) pane.innerHTML = '<div class="ops-empty">Loading tamper-evident audit trail…</div>';
+    try {
+        const [evRes, verRes] = await Promise.all([
+            opsFetchJson('/api/audit/events?limit=100'),
+            opsFetchJson('/api/audit/verify'),
+        ]);
+        opsState.auditEvents = evRes.data?.events || [];
+        opsState.auditVerification = verRes.data || { valid: verRes.ok };
+        renderAuditTab();
+    } catch (err) {
+        if (pane) pane.innerHTML = `<div class="ops-empty">Could not load audit log: ${opsEsc(err.message)}</div>`;
+    }
+}
+
+function renderAuditTab() {
+    const pane = document.getElementById('ops-pane-audit');
+    if (!pane) return;
+    const ver = opsState.auditVerification || { valid: true, checked: 0 };
+    const isOk = Boolean(ver.valid);
+    const events = opsState.auditEvents || [];
+
+    const rowsHtml = events.length
+        ? events.map(e => `
+            <tr>
+                <td class="tabular">#${Number(e.seq || 0)}</td>
+                <td class="tabular">${opsEsc(e.ts ? new Date(e.ts).toLocaleString() : '')}</td>
+                <td><code>${opsEsc(e.actor)}</code> <span class="ops-mini-pill">${opsEsc(e.role)}</span></td>
+                <td><code>${opsEsc(e.action)}</code></td>
+                <td>${opsEsc(e.targetNode || e.resource || '—')}</td>
+                <td><span class="ops-mini-pill" style="color:${e.outcome === 'denied' || e.outcome === 'error' ? '#dc2626' : '#16a34a'};">${opsEsc(e.outcome)}</span></td>
+                <td><code title="${opsEsc(e.entryHash || '')}">${opsEsc(String(e.entryHash || '').slice(0, 12))}</code></td>
+            </tr>
+        `).join('')
+        : '<tr><td colspan="7" class="ops-empty">No audit events recorded yet.</td></tr>';
+
+    pane.innerHTML = `
+        <div class="ops-section">
+            <div class="ops-section-head">
+                <div>
+                    <div class="ops-section-title">Tamper-Evident Security Audit Log</div>
+                    <div class="ops-section-sub">
+                        SHA-256 hash-chained log of worker registrations, secret reads, SSM commands, and cloud lifecycle events.
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <button type="button" class="worker-secondary-btn" onclick="loadAuditTabData()">${OPS_ICONS.refresh} Verify Chain</button>
+                    <a class="worker-run-btn" href="/api/audit/export.jsonl" download="computefabric-audit.jsonl" style="text-decoration:none;">Export SIEM (.jsonl)</a>
+                </div>
+            </div>
+            <div class="ops-card" style="margin-bottom:12px;border-left:3px solid ${isOk ? '#16a34a' : '#dc2626'};padding:10px 14px;">
+                <strong>${isOk ? 'Hash Chain Intact' : 'TAMPER DETECTED'}</strong> —
+                ${isOk
+                    ? `Verified ${Number(ver.checked || 0)} event(s). Head digest: <code>${opsEsc(String(ver.headHash || 'GENESIS').slice(0, 20))}</code>`
+                    : `Integrity mismatch at sequence #${Number(ver.brokenAtSeq || 0)}!`
+                }
+            </div>
+            <div style="overflow:auto;max-height:360px;">
+                <table class="ops-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+                    <thead>
+                        <tr>
+                            <th style="text-align:left;padding:6px;">Seq</th>
+                            <th style="text-align:left;padding:6px;">Timestamp</th>
+                            <th style="text-align:left;padding:6px;">Actor</th>
+                            <th style="text-align:left;padding:6px;">Action</th>
+                            <th style="text-align:left;padding:6px;">Target / Resource</th>
+                            <th style="text-align:left;padding:6px;">Outcome</th>
+                            <th style="text-align:left;padding:6px;">SHA-256</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            </div>
+        </div>
+    `;
 }

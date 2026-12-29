@@ -40,6 +40,7 @@ gpu = [
 
 [project.scripts]
 cf-cloud-worker = "computefabric_cloud.cli:main"
+cf-tls = "computefabric_cloud.tls_helper:main"
 computefabric = "computefabric_app.launcher:main"
 
 [tool.setuptools]

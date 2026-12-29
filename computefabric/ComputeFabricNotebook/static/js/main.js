@@ -692,6 +692,10 @@ async function connectCommServer() {
                         fetchAndShowAgents(true);
                     }
                 });
+            } else if (data.type === 'experiments_updated') {
+                if (typeof refreshExperimentsSidebar === 'function' && typeof sidebarOpen !== 'undefined' && sidebarOpen && activeSidebarPanel === 'experiments') {
+                    refreshExperimentsSidebar();
+                }
             }
         } catch (e) {
             console.error('Error parsing WS message:', e);
@@ -1404,7 +1408,17 @@ async function actionNewNotebook() {
         );
         if (!ok) return;
     }
+    if (typeof getActiveWorkspaceTab === 'function') {
+        const tab = getActiveWorkspaceTab();
+        if (tab && tab.kind === 'notebook') {
+            tab.workspacePath = null;
+            tab.title = 'Untitled.ipynb';
+            tab.isDirty = false;
+            if (typeof renderTabBar === 'function') renderTabBar();
+        }
+    }
     resetNotebookCanvas('Untitled.ipynb');
+    if (typeof refreshOutlineSidebar === 'function') refreshOutlineSidebar();
     showToast('New notebook created', 'info');
 }
 
@@ -1448,6 +1462,10 @@ async function actionRestartKernel() {
         if (!res.ok) throw new Error('Restart failed');
         logAction('Local and cluster kernel restarted');
         showToast('Kernel & cluster state reset', 'success');
+        if (typeof clearDebugLineHighlight === 'function') clearDebugLineHighlight();
+        const dbgBar = document.getElementById('debugger-bar');
+        if (dbgBar) dbgBar.classList.add('hidden');
+        if (typeof renderDebugSidebarState === 'function') renderDebugSidebarState({ finished: true });
         if (typeof refreshVariablesSidebar === 'function') refreshVariablesSidebar();
     } catch (err) {
         console.error(err);
@@ -2133,6 +2151,10 @@ function renderWorkerCard(agent, isOffline = false) {
     const hookTag = hookInfo && hookInfo.provider && hookInfo.provider !== 'none'
         ? `<span class="ops-mini-pill" title="${escapeHtml(hookInfo.lastHookResult || hookInfo.instanceId || hookInfo.provider)}">HOOK: ${escapeHtml(hookInfo.provider)}</span>`
         : '';
+    const idleRemSec = typeof agent.idleShutdownRemainingSec === 'number' ? agent.idleShutdownRemainingSec : null;
+    const idleBadge = !isOffline && idleRemSec !== null
+        ? `<span class="ops-mini-pill" title="Cloud idle auto-shutdown timer">Auto-stop ${idleRemSec >= 60 ? `${Math.ceil(idleRemSec / 60)}m` : `${idleRemSec}s`}</span>`
+        : '';
 
     return `
         <div class="worker-card ${isOffline ? 'is-offline' : ''}">
@@ -2143,6 +2165,7 @@ function renderWorkerCard(agent, isOffline = false) {
                     <span class="worker-origin-tag ${origin}">${originLabel}</span>
                     ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
                     ${hookTag}
+                    ${idleBadge}
                     ${rt && rt.pythonMinor ? `<span class="ops-mini-pill">Py ${escapeHtml(rt.pythonMinor)}</span>` : ''}
                     ${nodeTags.map(t => `<span class="ops-mini-pill">@${escapeHtml(t)}</span>`).join('')}
                     <span class="worker-id">${safeId} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
@@ -2153,6 +2176,7 @@ function renderWorkerCard(agent, isOffline = false) {
                     ${isOffline ? '' : `<button type="button" class="worker-run-btn" onclick="runRemoteOnNode(${cfJsArg(agent.nodeId)})">Run Active Cell</button>`}
                     ${isOffline ? '' : `<button type="button" class="worker-secondary-btn" onclick="opsToggleDrain(${cfJsArg(agent.nodeId)}, ${!isDraining})" title="${isDraining ? 'Resume scheduling tasks' : 'Drain worker (no new tasks)'}">${isDraining ? 'Resume' : 'Drain'}</button>`}
                     ${agent.cloudId ? `<button type="button" class="worker-secondary-btn" onclick="openCloudHooksModal(${cfJsArg(agent.cloudId)})" title="Configure auto-reconnect hooks or edit URL">Hooks</button>` : ''}
+                    ${agent.cloudId && !isOffline ? `<button type="button" class="worker-secondary-btn" onclick="stopCloudWorkerNow(${cfJsArg(agent.cloudId)}, ${cfJsArg(agent.nodeName || agent.nodeId)})" title="Stop or disconnect this cloud worker now">Stop VM</button>` : ''}
                     <button type="button" class="worker-reconnect-btn" onclick="reconnectClusterNode(${cfJsArg(agent.nodeId)}, ${cfJsArg(agent.nodeName || agent.nodeId)})" title="Reconnect worker (runs resolve hook if configured)">Reconnect</button>
                     <button type="button" class="worker-remove-btn" onclick="removeClusterNode(${cfJsArg(agent.nodeId)}, ${cfJsArg(agent.nodeName || agent.nodeId)}, false)" title="Evict device from cluster">Remove</button>
                     <button type="button" class="worker-block-btn" onclick="removeClusterNode(${cfJsArg(agent.nodeId)}, ${cfJsArg(agent.nodeName || agent.nodeId)}, true)" title="Evict and block device from reconnecting">Block</button>
@@ -2193,7 +2217,7 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
     const totalFreeRamGb = (agents.reduce((sum, a) => sum + ((a.specs?.RAM?.free || 0) / (1024 ** 3)), 0)).toFixed(1);
     const subtitleText = `${agents.length} online${disconnected.length > 0 ? ` · ${disconnected.length} reconnecting` : ''}${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}`;
 
-    const pipCmd = 'pip install "git+https://github.com/sRiSh-JaNa-tech/ComputeFabric.git#subdirectory=computefabric" && cf-cloud-worker run --mode server --listen-port 8765 --token <YOUR_CLUSTER_TOKEN>';
+    const pipCmd = 'curl -fLO https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-x86_64.run && chmod +x computefabric-agent-linux-x86_64.run && ./computefabric-agent-linux-x86_64.run --token <YOUR_CLUSTER_TOKEN> --name cloud-gpu-1';
     const showCloudPanel = cloudPanelOpen || (agents.length === 0 && disconnected.length === 0);
     const cloudPanelHtml = `
         <div id="cloud-add-panel" class="cloud-add-panel ${showCloudPanel ? '' : 'hidden'}">
@@ -2347,6 +2371,7 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
                 <div id="ops-pane-cluster" class="ops-tab-pane ${activeTab === 'cluster' ? '' : 'hidden'}">${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}</div>
                 <div id="ops-pane-patch" class="ops-tab-pane ${activeTab === 'patch' ? '' : 'hidden'}"></div>
                 <div id="ops-pane-systems" class="ops-tab-pane ${activeTab === 'systems' ? '' : 'hidden'}"></div>
+                <div id="ops-pane-audit" class="ops-tab-pane ${activeTab === 'audit' ? '' : 'hidden'}"></div>
             </div>
         </div>
     `;
@@ -2357,6 +2382,23 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
         loadPatchTabData(false);
     } else if (activeTab === 'systems' && typeof loadSystemsTabData === 'function') {
         loadSystemsTabData();
+    } else if (activeTab === 'audit' && typeof loadAuditTabData === 'function') {
+        loadAuditTabData();
+    }
+}
+
+async function stopCloudWorkerNow(cloudId, label) {
+    showToast(`Stopping cloud worker ${label}…`, 'info');
+    try {
+        const res = await fetch(`/api/cloud-nodes/${encodeURIComponent(cloudId)}/stop`, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || data.message || 'Stop failed');
+        showToast(data.message || `Stopped ${label}`, 'success');
+        pollAgents().then(() => {
+            if (document.getElementById('agents-modal')) fetchAndShowAgents(true);
+        });
+    } catch (err) {
+        showToast(err.message || `Failed to stop ${label}`, 'error');
     }
 }
 
