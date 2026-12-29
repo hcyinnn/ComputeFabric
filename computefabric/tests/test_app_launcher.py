@@ -292,6 +292,57 @@ class TestComputeFabricAppLauncher(unittest.TestCase):
         self.assertNotEqual(info_restarted["notebookPid"], info["notebookPid"])
         self.assertNotEqual(info_restarted["commPid"], info["commPid"])
 
+    def test_06_cli_status_redacts_token_and_logs_subcommand(self):
+        import contextlib
+        import io
+        import json
+
+        from computefabric_app.launcher import main as launcher_main
+
+        orig_data = os.environ.get("CF_DATA_DIR")
+        try:
+            os.environ["CF_DATA_DIR"] = self.tmp_data
+            info = start_app(
+                preferred_port=19860,
+                workspace_dir=self.tmp_ws,
+                data_dir=self.tmp_data,
+                open_browser=False,
+                wait_timeout=25.0,
+            )
+            real_tok = info["notebookToken"]
+
+            # Default `status` redacts notebookToken and loginUrl token
+            buf_redacted = io.StringIO()
+            with contextlib.redirect_stdout(buf_redacted):
+                rc = launcher_main(["status"])
+            self.assertEqual(rc, 0)
+            st_redacted = json.loads(buf_redacted.getvalue())
+            self.assertTrue(st_redacted["running"])
+            self.assertNotIn(real_tok, st_redacted.get("notebookToken", ""))
+            self.assertNotIn(real_tok, st_redacted.get("loginUrl", ""))
+            self.assertIn("redacted", st_redacted.get("notebookToken", ""))
+
+            # `--show-token` reveals plaintext notebookToken
+            buf_shown = io.StringIO()
+            with contextlib.redirect_stdout(buf_shown):
+                rc2 = launcher_main(["status", "--show-token"])
+            self.assertEqual(rc2, 0)
+            st_shown = json.loads(buf_shown.getvalue())
+            self.assertEqual(st_shown.get("notebookToken"), real_tok)
+
+            # `logs --tail 5` prints service headers cleanly without error
+            buf_logs = io.StringIO()
+            with contextlib.redirect_stdout(buf_logs):
+                rc3 = launcher_main(["logs", "--tail", "5"])
+            self.assertEqual(rc3, 0)
+            self.assertIn("comm_server.log", buf_logs.getvalue())
+            self.assertIn("notebook.log", buf_logs.getvalue())
+        finally:
+            if orig_data is None:
+                os.environ.pop("CF_DATA_DIR", None)
+            else:
+                os.environ["CF_DATA_DIR"] = orig_data
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
