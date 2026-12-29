@@ -244,6 +244,45 @@ class TestEnterpriseSecurityControls(unittest.TestCase):
             r_dev_who = client.get("/api/auth/whoami", headers={"X-CF-Notebook-Token": "dev-tok-123"})
             self.assertEqual(r_dev_who.status_code, 200)
             self.assertEqual(r_dev_who.get_json()["role"], "developer")
+
+            # Developer must be blocked from decrypting secrets, reading audit logs, or mutating cloud burst/parameters
+            self.assertEqual(
+                client.get("/api/ssm/params/value?name=FOO", headers={"X-CF-Notebook-Token": "dev-tok-123"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.get("/api/ssm/params/FOO/value", headers={"X-CF-Notebook-Token": "dev-tok-123"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.get("/api/audit/events", headers={"X-CF-Notebook-Token": "dev-tok-123"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/ssm/params",
+                    json={"name": "P1", "value": "v"},
+                    headers={"X-CF-Notebook-Token": "dev-tok-123"},
+                ).status_code,
+                403,
+            )
+
+            # Viewer must be blocked from SSM params and audit logs
+            self.assertEqual(
+                client.get("/api/ssm/params", headers={"X-CF-Notebook-Token": "view-tok-456"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.get("/api/audit/verify", headers={"X-CF-Notebook-Token": "view-tok-456"}).status_code,
+                403,
+            )
+
+            # URL query-token login (`/?token=<dev_token>`) must set session cookie for developer/viewer roles
+            r_login = client.get("/?token=dev-tok-123")
+            self.assertEqual(r_login.status_code, 302)
+            r_cookie_who = client.get("/api/auth/whoami")
+            self.assertEqual(r_cookie_who.status_code, 200)
+            self.assertEqual(r_cookie_who.get_json()["role"], "developer")
         finally:
             if orig_dev is None:
                 os.environ.pop("CF_DEVELOPER_TOKENS", None)
@@ -253,6 +292,17 @@ class TestEnterpriseSecurityControls(unittest.TestCase):
                 os.environ.pop("CF_VIEWER_TOKENS", None)
             else:
                 os.environ["CF_VIEWER_TOKENS"] = orig_view
+
+    def test_04_tls_helper_san_format_supports_ipv4_ipv6_and_dns(self):
+        agent_src = os.path.join(REPO_ROOT, "ComputeAgent", "src")
+        if agent_src not in sys.path:
+            sys.path.insert(0, agent_src)
+        import tls_helper
+
+        self.assertEqual(tls_helper._format_san("127.0.0.1"), "IP:127.0.0.1")
+        self.assertEqual(tls_helper._format_san("::1"), "IP:::1")
+        self.assertEqual(tls_helper._format_san("2001:db8::1"), "IP:2001:db8::1")
+        self.assertEqual(tls_helper._format_san("head.example.internal"), "DNS:head.example.internal")
 
 
 if __name__ == "__main__":

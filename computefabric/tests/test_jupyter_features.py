@@ -93,9 +93,18 @@ class TestJupyterBackendFeatures(unittest.TestCase):
         raw_pickle = base64.b64encode(cloudpickle.dumps({"a": 1})).decode("ascii")
         blocked = nb_app._deserialize({"__cf_type__": "cloudpickle", "__cf_data__": raw_pickle})
         self.assertEqual(blocked, raw_pickle)
+        self.assertTrue(nb_app._is_blocked_cloudpickle_envelope({"__cf_type__": "cloudpickle", "__cf_data__": raw_pickle}))
         # JSON-safe tuple & set roundtrip cleanly without pickle
         self.assertEqual(nb_app._deserialize(nb_app._serialize((1, "x"))), (1, "x"))
         self.assertEqual(nb_app._deserialize(nb_app._serialize({1, 2})), {1, 2})
+
+        # Same-origin normalization accepts default-port and same-port loopback aliases, rejects cross-port & external origins
+        self.assertTrue(nb_app._is_same_origin("http://localhost:18780", "localhost:18780"))
+        self.assertTrue(nb_app._is_same_origin("http://127.0.0.1:18780", "localhost:18780"))
+        self.assertTrue(nb_app._is_same_origin("http://localhost", "localhost:80"))
+        self.assertFalse(nb_app._is_same_origin("http://localhost:3000", "localhost:18780"))
+        self.assertFalse(nb_app._is_same_origin("https://evil.example", "localhost:18780"))
+        self.assertFalse(nb_app._is_same_origin("null", "localhost:18780"))
 
     # ── 1. Core Execution & Local Interrupt ────────────────────────────────
 
@@ -261,6 +270,9 @@ class TestJupyterBackendFeatures(unittest.TestCase):
         local_names = {v["name"]: v["preview"] for v in start["locals"]}
         self.assertEqual(local_names.get("a"), "10")
         self.assertEqual(local_names.get("b"), "20")
+        # IPython internal underscore variables & runtime handles must never leak into debugger locals
+        for leaked in ("_", "_ih", "_oh", "_dh", "_i", "cf", "In", "Out"):
+            self.assertNotIn(leaked, local_names)
 
         step1 = self.client.post("/api/debug/command", json={"sessionId": "default", "command": "step_over"}).get_json()
         self.assertTrue(step1["paused"])

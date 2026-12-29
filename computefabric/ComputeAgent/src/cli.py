@@ -114,6 +114,14 @@ def _cmd_run(args):
         env["CF_ON_START_HOOK"] = args.on_start
     if getattr(args, "on_disconnect", ""):
         env["CF_ON_DISCONNECT_HOOK"] = args.on_disconnect
+    if getattr(args, "tls_ca", ""):
+        env["CF_TLS_CA"] = args.tls_ca
+    if getattr(args, "tls_cert", ""):
+        env["CF_TLS_CERT"] = args.tls_cert
+    if getattr(args, "tls_key", ""):
+        env["CF_TLS_KEY"] = args.tls_key
+    if getattr(args, "mtls", False):
+        env["CF_MTLS_REQUIRED"] = "true"
     _augment_gpu_env(env)
 
     if getattr(args, "no_supervisor", False):
@@ -200,6 +208,14 @@ def _cmd_cluster_up(args):
             env["CF_ON_START_HOOK"] = args.on_start
         if getattr(args, "on_disconnect", ""):
             env["CF_ON_DISCONNECT_HOOK"] = args.on_disconnect
+        if getattr(args, "tls_ca", ""):
+            env["CF_TLS_CA"] = args.tls_ca
+        if getattr(args, "tls_cert", ""):
+            env["CF_TLS_CERT"] = args.tls_cert
+        if getattr(args, "tls_key", ""):
+            env["CF_TLS_KEY"] = args.tls_key
+        if getattr(args, "mtls", False):
+            env["CF_MTLS_REQUIRED"] = "true"
         _augment_gpu_env(env)
         print(f"  -> {worker_name} | GPU {idx}: {gpu_name} | ws://{args.listen_host}:{listen_port} (health :{health_port})")
         procs.append(subprocess.Popen(cmd, env=env))
@@ -367,6 +383,14 @@ def _cmd_systemd(args):
         extra_env += f'\nEnvironment="CF_ON_START_HOOK={_systemd_escape_env(args.on_start)}"'
     if getattr(args, "on_disconnect", ""):
         extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={_systemd_escape_env(args.on_disconnect)}"'
+    if getattr(args, "tls_ca", ""):
+        extra_env += f'\nEnvironment="CF_TLS_CA={_systemd_escape_env(args.tls_ca)}"'
+    if getattr(args, "tls_cert", ""):
+        extra_env += f'\nEnvironment="CF_TLS_CERT={_systemd_escape_env(args.tls_cert)}"'
+    if getattr(args, "tls_key", ""):
+        extra_env += f'\nEnvironment="CF_TLS_KEY={_systemd_escape_env(args.tls_key)}"'
+    if getattr(args, "mtls", False):
+        extra_env += '\nEnvironment="CF_MTLS_REQUIRED=true"'
 
     gpu_flag = " --gpu-per-task" if getattr(args, "gpu_per_task", False) else ""
     env_file_path = "/etc/computefabric/worker.env"
@@ -433,6 +457,10 @@ def main(argv=None):
         p.add_argument("--gpu-per-task", action="store_true", help="Pin CUDA_VISIBLE_DEVICES round-robin per parallel task")
         p.add_argument("--on-start", default=os.getenv("CF_ON_START_HOOK", ""), help="Optional shell hook command to run on worker startup/boot")
         p.add_argument("--on-disconnect", default=os.getenv("CF_ON_DISCONNECT_HOOK", ""), help="Optional shell hook command to run when Head disconnects")
+        p.add_argument("--tls-ca", default=os.getenv("CF_TLS_CA", ""), help="Path to cluster CA PEM certificate for TLS/mTLS verification")
+        p.add_argument("--tls-cert", default=os.getenv("CF_TLS_CERT", ""), help="Path to worker PEM certificate for TLS/mTLS")
+        p.add_argument("--tls-key", default=os.getenv("CF_TLS_KEY", ""), help="Path to worker PEM private key for TLS/mTLS")
+        p.add_argument("--mtls", action="store_true", default=os.getenv("CF_MTLS_REQUIRED", "").strip().lower() in ("1", "true", "yes"), help="Require client certificate verification (mTLS) in server mode")
 
     p_run = sub.add_parser("run", help="Run a nonstop supervised ComputeFabric worker")
     add_common_flags(p_run)

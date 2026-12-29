@@ -45,15 +45,13 @@
 ## 2. Core Components
 
 ### 2.1 Local Desktop Application & Chrome Launcher — `computefabric_app/`
-- **Launcher**: [computefabric_app/launcher.py](computefabric_app/launcher.py) & [computefabric_app/__main__.py](computefabric_app/__main__.py), exposed via `computefabric` CLI in [pyproject.toml](pyproject.toml).
+- **Launcher**: [computefabric_app/launcher.py](computefabric_app/launcher.py) & [computefabric_app/__main__.py](computefabric_app/__main__.py), exposed via `computefabric` CLI (`start`, `stop`, `restart`, `status`, `logs`, `tls-init`, `install-icon`, `uninstall-icon`) in [pyproject.toml](pyproject.toml).
+- **Zero-Prerequisite Native Installers**: Self-contained desktop installers bundling Python, Node.js, and dependencies are published for **Windows** (`.exe` NSIS installer), **macOS** (`.dmg` for Apple Silicon arm64 & Intel x64), and **Linux** (`.run` self-extracting installer & `.deb` package).
 - **Collision-Free Dedicated Port Block**:
-  - Defaults to **`18780`** (public UI & worker gateway), **`18781`** (internal CommServer), and **`18782`** (internal Notebook Engine), with automatic free-port selection (`pick_free_port()`) if any port is busy—avoiding conflicts with common dev ports (`3000`, `5000`, `5173`, `8000`, `8080`, `8888`) and Docker Head containers.
-- **Single-Instance & Chrome Launch**:
-  - Persists runtime metadata (`publicPort`, `commPort`, `notebookPort`, PIDs, `workspaceDir`) in `%LOCALAPPDATA%\ComputeFabric\runtime.json` (macOS/Linux XDG equivalents) alongside `computefabric.db`, checkpoints, and `logs/`.
-  - Probes `/health` on launch: if already running, immediately opens Google Chrome to the active URL without spawning duplicate processes; otherwise starts `comm_server` + `ComputeFabricNotebook` silently (`CREATE_NO_WINDOW | DETACHED_PROCESS` on Windows) with `ENABLE_LAN_DISCOVERY=true`, waits for `/health`, and launches Google Chrome (normal tab by default, optional `--app-window` frameless mode).
-- **Desktop & Start Menu Icons**:
-  - [computefabric_app/install_shortcut.py](computefabric_app/install_shortcut.py) and [scripts/setup_desktop_app.ps1](scripts/setup_desktop_app.ps1) create `ComputeFabric Notebook.lnk` on the Windows Desktop and Start Menu (running `pythonw.exe -m computefabric_app start` with [favicon.ico](ComputeFabricNotebook/static/images/favicon.ico)), plus `.desktop` (Linux) and `.command` (macOS) support.
-  - Graceful server shutdown is available via `python -m computefabric_app stop` or **File → Shut Down Server** (`POST /api/app/shutdown`).
+  - Defaults to **`18780`** (public UI & worker gateway), **`18781`** (internal CommServer), and **`18782`** (internal Notebook Engine), with automatic free-port selection (`pick_free_port()`) if any port is busy.
+- **Secure-by-Default Binding**:
+  - Binds to `127.0.0.1` (`ENABLE_LAN_DISCOVERY=false`) by default; pass `--lan` (or set `PUBLIC_HOST=0.0.0.0` + `ENABLE_LAN_DISCOVERY=true`) to accept LAN workers.
+  - Persists runtime metadata in `%LOCALAPPDATA%\ComputeFabric\runtime.json` (macOS/Linux XDG equivalents) alongside `computefabric.db`, blobs, checkpoints, and `logs/`. `computefabric status` redacts `notebookToken`/`loginUrl` unless `--show-token` is passed.
 
 ---
 
@@ -65,15 +63,18 @@
 - **Networking & Multi-Head Token-Matched Discovery**:
   - `startSinglePortGateway()` routes browser WebSockets and inbound worker WebSockets to `comm_server`, answers `/_cf/discover` directly, and proxies Notebook HTTP requests to `NOTEBOOK_UPSTREAM_URL`.
   - **Challenge-Response Discovery (`computeDiscoveryTokenProof` / `buildDiscoveryPayload`)**:
-    - UDP beacon (`startLanDiscoveryBeacon()`, UDP `5381`) responds to `COMPUTEFABRIC_DISCOVER:<nonce>` (backwards-compatible with plain `COMPUTEFABRIC_DISCOVER`).
-    - HTTP endpoint `GET /_cf/discover?nonce=<nonce>` exposed on both internal and public gateway ports.
-    - Both return `{ service: "computefabric-head", clusterName, wsPort: PUBLIC_PORT || PORT, requiresToken, nonce, tokenProof }` where `tokenProof = SHA-256("cf-discover:" + CLUSTER_TOKEN + ":" + nonce)`—never exposing plaintext cluster tokens over the network.
-  - **Shared WS Lifecycle (`attachSocketHandlers`)**: Used identically for inbound LAN/tunnel workers (`wss.on('connection')`) and Head-initiated outbound cloud worker connections (`connectCloudNode`), with offline grace tracking (`offlineNodes`), automatic exponential-backoff reconnect for cloud nodes, and manual `POST /nodes/:nodeId/reconnect`.
-- **Persistence ([comm_server/src/store/sqliteStore.ts](comm_server/src/store/sqliteStore.ts))**:
-  - Embedded `node:sqlite` (`WAL` mode) with 5 tables: `globals`, `global_imports`, `task_history`, `cloud_nodes`, and `blocked_nodes`.
-- **Scheduling, Cloud Management & Device Removal**:
+    - Opt-in (`ENABLE_LAN_DISCOVERY=true`) UDP beacon (`startLanDiscoveryBeacon()`, UDP `5381`) responds to `COMPUTEFABRIC_DISCOVER:<nonce>`, and HTTP endpoint `GET /_cf/discover?nonce=<nonce>` is rate-limited on both internal and public gateway ports.
+    - Both return `{ service: "computefabric-head", clusterName, wsPort: PUBLIC_PORT || PORT, requiresToken, nonce, serverSalt, tokenProof }` where `tokenProof = HMAC-SHA256(CLUSTER_TOKEN, "cf-discover:v2:" + nonce + ":" + serverSalt)`—never exposing plaintext cluster tokens or permitting static offline brute-force across sessions.
+  - **Shared WS Lifecycle (`attachSocketHandlers`)**: Used identically for inbound LAN/tunnel workers (`wss.on('connection')`) and Head-initiated outbound cloud worker connections (`connectCloudNode`), with offline grace tracking (`offlineNodes`), automatic exponential-backoff reconnect, Cloud Idle Auto-Shutdown (`checkIdleCloudNodes`), and manual `POST /nodes/:nodeId/reconnect` / `POST /cloud-nodes/:id/stop`.
+- **Persistence ([comm_server/src/store/sqliteStore.ts](comm_server/src/store/sqliteStore.ts) & [comm_server/src/store/blobStore.ts](comm_server/src/store/blobStore.ts))**:
+  - Embedded `node:sqlite` (`WAL` mode) with **16 tables**: `globals`, `global_imports`, `task_history`, `cloud_nodes`, `blocked_nodes`, `parameters`, `node_tags`, `ops_commands`, `patch_baselines`, `experiments`, `experiment_runs`, `run_metrics`, `run_artifacts`, `batch_jobs`, `batch_shards`, `cloud_burst_templates`, and `audit_events` (hash-chained SHA-256 tamper-evident log).
+  - Content-addressed SHA-256 disk **Blob Store** (`0700`/`0600` permissions, LRU eviction quota, streaming `PUT/GET /blobs/:sha256`, optional S3 redirect via `CF_ARTIFACT_STORE_S3_URL`).
+- **Scheduling, ML Experiment Tracking, Cloud Burst & Security**:
   - `scoreWorker(node, requireGpu)` ranks connected workers by active slot headroom, free RAM, CPU cores, and GPU count/VRAM.
-  - Endpoints: `POST /execute`, `POST /distribute/batch` (concurrent task pools + `task_progress` streaming + automatic failover retries), `GET/POST /cloud-nodes`, `POST /cloud-nodes/batch`, `DELETE /cloud-nodes/:id`, `POST /nodes/:nodeId/remove`, `POST /nodes/:nodeId/reconnect`, `GET /nodes/blocked`, `POST /nodes/:nodeId/unblock`, `POST /interrupt`, `POST /kernel/reset`.
+  - **Experiment Tracking & Resumable Batches**: `/experiments`, `/experiments/:id/runs`, `/runs/:runId/metrics`, `/runs/:runId/artifacts`, `/experiments/:id/export?format=csv|mlflow_json`, and checkpointed resumable `/distribute/batch` + `/batches` (`batch_id`).
+  - **Multi-Node PyTorch (`POST /orchestrate/torchrun`)**: Elects rank-0 rendezvous master (`MASTER_ADDR`/`MASTER_PORT`) and coordinates distributed DDP runs across GPU workers.
+  - **Cloud Burst & Idle Auto-Stop ([comm_server/src/cloud/burstProviders.ts](comm_server/src/cloud/burstProviders.ts), [comm_server/src/hooks/cloudHooks.ts](comm_server/src/hooks/cloudHooks.ts))**: Generates SHA-256-verified bootstrap scripts for AWS EC2, RunPod, Vast.ai, and custom VMs, with idle timeout auto-shutdown (`idleTimeoutMinutes`).
+  - **Enterprise Security ([comm_server/src/security/tls.ts](comm_server/src/security/tls.ts))**: Scoped Parameter Store (`global`, `head-only`, `tag:<t>`, `node:<id>`), SHA-256 hash-chained Audit Log (`/audit/events`, `/audit/verify`, `/audit/export.jsonl`), opt-in multi-user RBAC (`admin`/`developer`/`viewer`), and native TLS/mTLS (`CF_TLS_CERT`, `CF_TLS_KEY`, `CF_TLS_CA`, `CF_MTLS_REQUIRED`).
 
 ---
 
@@ -92,8 +93,8 @@
   - **Checkpoints**: Timestamped revision snapshots (`GET/POST /api/checkpoints`, `POST /api/checkpoints/restore`, `DELETE /api/checkpoints/<id>`).
   - **Multi-Format Export (`POST /api/export`)**: Exports notebooks to standalone **HTML** (`.html`), **Markdown** (`.md`), **LaTeX** (`.tex`), keyboard-driven **Reveal Slides** (`.slides.html`), and print-ready **PDF** view.
   - **Integrated Stateful Terminal (`TerminalSession`)**: Persistent `cwd` (`cd`/`pwd`), PowerShell with `CREATE_NO_WINDOW` on Windows and `/bin/sh` on Unix (`GET /api/terminal/cwd`, `POST /api/terminal/exec`, `POST /api/terminal/interrupt`).
-- **Distributed Client Runtime ([ComputeFabricNotebook/cf_runtime.py](ComputeFabricNotebook/cf_runtime.py))**:
-  - Pre-injected as `cf` (`cf.cluster_info()`, `cf.submit(...)`, `cf.gather(...)`, `cf.map(...)`), extracting callable source (`_extract_callable_source`) alongside Python version metadata so cross-version Head/Worker clusters (e.g., Python 3.11 ↔ 3.12) compile functions safely without bytecode `CodeType` segfaults.
+- **Distributed Client Runtime ([ComputeFabricNotebook/cf_runtime.py](ComputeFabricNotebook/cf_runtime.py) & [ComputeAgent/src/cf_worker_runtime.py](ComputeAgent/src/cf_worker_runtime.py))**:
+  - Pre-injected as `cf` on both Head and Worker subprocesses (via authenticated loopback `/_internal/cf_rpc` bridge): `cf.cluster_info()`, `cf.submit(...)`, `cf.gather(...)`, `cf.map(..., batch_id=...)`, `cf.map_parquet(...)`, `@cf.remote(...)`, `cf.torchrun(...)`, `cf.start_run(...)`, `cf.log_param(...)`, `cf.log_metric(...)`, `cf.log_artifact(...)`, `cf.put_blob(...)`, `cf.get_blob(...)`, and scoped `cf.get_param(...)`.
 
 ---
 

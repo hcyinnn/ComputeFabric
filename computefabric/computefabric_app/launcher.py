@@ -8,6 +8,7 @@ if busy) and opens the notebook directly in Google Chrome — no Docker required
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import secrets
@@ -380,13 +381,61 @@ def _show_windows_error(title: str, message: str):
         pass
 
 
+def _compute_app_code_fingerprint(repo_root: str) -> str:
+    """Fast deterministic fingerprint of key backend runtime files to detect upgrades/rebuilds."""
+    h = hashlib.sha256()
+    key_files = (
+        os.path.join("comm_server", "dist", "index.js"),
+        os.path.join("comm_server", "dist", "store", "sqliteStore.js"),
+        os.path.join("comm_server", "dist", "opsUtils.js"),
+        os.path.join("comm_server", "dist", "hooks", "cloudHooks.js"),
+        os.path.join("ComputeFabricNotebook", "main.py"),
+        os.path.join("ComputeFabricNotebook", "kernel_manager.py"),
+        os.path.join("ComputeFabricNotebook", "workspace_manager.py"),
+        os.path.join("ComputeFabricNotebook", "cf_runtime.py"),
+        os.path.join("computefabric_app", "launcher.py"),
+    )
+    for rel in key_files:
+        full = os.path.join(repo_root, rel)
+        try:
+            st = os.stat(full)
+            h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{rel}:missing\n".encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
+def _comm_server_needs_rebuild(repo_root: str, dist_entry: str) -> bool:
+    """In dev checkouts with TypeScript sources & node_modules, rebuild dist if src/*.ts is newer."""
+    if not os.path.isfile(dist_entry):
+        return True
+    comm_dir = os.path.join(repo_root, "comm_server")
+    src_dir = os.path.join(comm_dir, "src")
+    node_modules = os.path.join(comm_dir, "node_modules")
+    if not (os.path.isdir(src_dir) and os.path.isdir(node_modules)):
+        return False
+    try:
+        dist_mtime = os.path.getmtime(dist_entry)
+        for root, _, files in os.walk(src_dir):
+            for fname in files:
+                if fname.endswith(".ts"):
+                    if os.path.getmtime(os.path.join(root, fname)) > dist_mtime:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
 def _ensure_comm_server_built(repo_root: str):
     dist_entry = os.path.join(repo_root, "comm_server", "dist", "index.js")
-    if os.path.isfile(dist_entry):
+    needs_build = _comm_server_needs_rebuild(repo_root, dist_entry)
+    if not needs_build and os.path.isfile(dist_entry):
         return dist_entry
 
     npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm_bin:
+        if os.path.isfile(dist_entry):
+            return dist_entry
         raise RuntimeError("comm_server/dist/index.js not found and npm is not installed.")
 
     comm_dir = os.path.join(repo_root, "comm_server")
@@ -410,19 +459,24 @@ def start_app(
     data_dir = os.path.realpath(data_dir) if data_dir else get_app_data_dir()
     os.makedirs(data_dir, exist_ok=True)
     lan_enabled = bool(allow_lan or os.getenv("CF_ALLOW_LAN", "false").strip().lower() == "true")
+    repo_root = get_repo_root()
+    comm_entry = _ensure_comm_server_built(repo_root)
+    code_fingerprint = _compute_app_code_fingerprint(repo_root)
     existing = get_running_instance(data_dir)
     if existing:
-        if bool(existing.get("lanEnabled")) == lan_enabled:
+        same_lan = bool(existing.get("lanEnabled")) == lan_enabled
+        same_repo = existing.get("repoRoot") == repo_root
+        same_code = existing.get("codeFingerprint") == code_fingerprint
+        both_alive = _pid_alive(existing.get("commPid")) and _pid_alive(existing.get("notebookPid"))
+        if same_lan and same_repo and same_code and both_alive:
             launch_url = existing.get("loginUrl") or existing["url"]
             if open_browser:
                 open_in_chrome(launch_url, app_window=app_window)
             return {**existing, "reused": True}
-        # Requested LAN mode differs from the running instance; restart cleanly to apply it
+        # Running instance is stale (code upgraded, LAN mode changed, or missing backend process); restart cleanly
         stop_app(data_dir)
         time.sleep(0.35)
 
-    repo_root = get_repo_root()
-    comm_entry = _ensure_comm_server_built(repo_root)
     node_bin = _resolve_node_executable(repo_root)
     if not node_bin:
         raise RuntimeError("Node.js ('node') is required to run ComputeFabric CommServer.")
@@ -538,6 +592,8 @@ def start_app(
         "notebookPid": nb_proc.pid,
         "workspaceDir": ws_dir,
         "dataDir": data_dir,
+        "repoRoot": repo_root,
+        "codeFingerprint": code_fingerprint,
         "lanEnabled": lan_enabled,
         "startedAt": time.time(),
     }
@@ -576,6 +632,20 @@ def stop_app(data_dir: str = None) -> dict:
     if not state:
         return {"stopped": False, "message": "ComputeFabric is not running."}
 
+    comm_port = state.get("commPort")
+    if comm_port:
+        try:
+            tok = _load_or_create_cluster_token(data_dir)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{int(comm_port)}/vars/clear",
+                method="DELETE",
+                headers={"X-CF-Token": tok},
+            )
+            with urllib.request.urlopen(req, timeout=1.5):
+                pass
+        except Exception:
+            pass
+
     _terminate_pid(state.get("notebookPid"))
     _terminate_pid(state.get("commPid"))
     try:
@@ -608,7 +678,24 @@ def main(argv=None):
         p_start.add_argument("--foreground", action="store_true", help="Keep launcher alive until interrupted or stopped")
 
         sub.add_parser("stop", help="Stop running ComputeFabric servers")
-        sub.add_parser("status", help="Show running ComputeFabric application status")
+
+        p_restart = sub.add_parser("restart", help="Restart running ComputeFabric servers cleanly")
+        p_restart.add_argument("--port", type=int, default=None, help=f"Preferred public port (default: {DEFAULT_PUBLIC_PORT})")
+        p_restart.add_argument("--workspace", type=str, default=None, help="Workspace folder path")
+        p_restart.add_argument("--no-browser", action="store_true", help="Restart servers without opening Chrome")
+        p_restart.add_argument("--lan", action="store_true", help="Bind gateway to 0.0.0.0 and enable LAN worker discovery")
+
+        p_status = sub.add_parser("status", help="Show running ComputeFabric application status")
+        p_status.add_argument("--show-token", action="store_true", help="Include plaintext notebookToken and loginUrl in JSON output")
+
+        p_logs = sub.add_parser("logs", help="Show recent CommServer and Notebook logs")
+        p_logs.add_argument("--service", choices=["all", "comm", "notebook"], default="all", help="Which service log to show")
+        p_logs.add_argument("--tail", type=int, default=60, help="Number of lines per log file (default: 60)")
+
+        p_tls = sub.add_parser("tls-init", help="Generate self-signed Cluster CA, Head, and Worker TLS/mTLS certs")
+        p_tls.add_argument("--out-dir", default=os.path.join(get_app_data_dir(), "pki"), help="Output directory for generated PEM files")
+        p_tls.add_argument("--san", action="append", default=[], help="Extra SAN DNS name or IP (repeatable)")
+        p_tls.add_argument("--days", type=int, default=825, help="Certificate validity in days")
 
         p_icon = sub.add_parser("install-icon", help="Create Desktop and Start Menu shortcuts")
         p_icon.add_argument("--app-window", action="store_true", help="Shortcut opens Chrome in app-window mode")
@@ -649,12 +736,74 @@ def main(argv=None):
             print("ComputeFabric stopped." if res["stopped"] else res["message"])
             return 0
 
+        if cmd == "restart":
+            prev = read_runtime_state() or {}
+            stop_app()
+            info = start_app(
+                preferred_port=getattr(args, "port", None) or prev.get("publicPort"),
+                workspace_dir=getattr(args, "workspace", None) or prev.get("workspaceDir"),
+                open_browser=not getattr(args, "no_browser", False),
+                allow_lan=getattr(args, "lan", False) or bool(prev.get("lanEnabled")),
+            )
+            print(
+                f"ComputeFabric Notebook (restarted): {info.get('url')} "
+                f"(workspace: {info['workspaceDir']})",
+                flush=True,
+            )
+            return 0
+
         if cmd == "status":
             inst = get_running_instance()
             if inst:
-                print(json.dumps({"running": True, **inst}, indent=2))
+                out = dict(inst)
+                if not getattr(args, "show_token", False):
+                    if "notebookToken" in out:
+                        out["notebookToken"] = "***redacted*** (pass --show-token to reveal)"
+                    if "loginUrl" in out:
+                        out["loginUrl"] = f"{out.get('url', '')}/?token=***redacted***"
+                print(json.dumps({"running": True, **out}, indent=2))
             else:
                 print(json.dumps({"running": False}, indent=2))
+            return 0
+
+        if cmd == "logs":
+            logs_dir = os.path.join(get_app_data_dir(), "logs")
+            svc = getattr(args, "service", "all")
+            tail_n = max(1, int(getattr(args, "tail", 60) or 60))
+            targets = []
+            if svc in ("all", "comm"):
+                targets.append(("comm_server.log", os.path.join(logs_dir, "comm_server.log")))
+            if svc in ("all", "notebook"):
+                targets.append(("notebook.log", os.path.join(logs_dir, "notebook.log")))
+            for label, path in targets:
+                print(f"=== {label} ({path}) ===")
+                if not os.path.isfile(path):
+                    print("  (log file not found)")
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        lines = fh.readlines()
+                    for line in lines[-tail_n:]:
+                        print(line, end="")
+                    if lines and not lines[-1].endswith("\n"):
+                        print()
+                except OSError as exc:
+                    print(f"  (failed to read log: {exc})")
+            return 0
+
+        if cmd == "tls-init":
+            repo_root = get_repo_root()
+            agent_src = os.path.join(repo_root, "ComputeAgent", "src")
+            if agent_src not in sys.path:
+                sys.path.insert(0, agent_src)
+            from tls_helper import init_cluster_pki
+
+            out = init_cluster_pki(
+                getattr(args, "out_dir"),
+                extra_sans=getattr(args, "san", None) or [],
+                days=int(getattr(args, "days", 825) or 825),
+            )
+            print(json.dumps(out, indent=2))
             return 0
 
         if cmd == "install-icon":

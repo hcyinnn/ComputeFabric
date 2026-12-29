@@ -837,13 +837,22 @@ def _check_rbac_authorization(role: str, method: str, path: str) -> bool:
     if role == "viewer":
         if method != "GET":
             return False
-        blocked_viewer_prefixes = ("/api/terminal/", "/api/ssm/params", "/api/fs/")
+        blocked_viewer_prefixes = (
+            "/api/terminal/",
+            "/api/ssm/",
+            "/api/fs/",
+            "/api/audit/",
+            "/api/cloud-burst/",
+        )
         if any(path.startswith(p) for p in blocked_viewer_prefixes):
             return False
         return True
     if role == "developer":
         admin_only_prefixes = (
             "/api/ssm/command",
+            "/api/ssm/nodes/",
+            "/api/ssm/params/value",
+            "/api/audit/",
             "/api/patch/apply",
             "/api/patch/rollback",
             "/api/app/shutdown",
@@ -851,9 +860,13 @@ def _check_rbac_authorization(role: str, method: str, path: str) -> bool:
         )
         if any(path.startswith(p) for p in admin_only_prefixes):
             return False
+        if path.startswith("/api/ssm/params") and (method != "GET" or path.endswith("/value")):
+            return False
         if path.startswith("/api/cloud-nodes") and method != "GET":
             return False
-        if path.startswith("/api/ssm/params") and method != "GET":
+        if path.startswith("/api/cloud-burst") and method != "GET":
+            return False
+        if path.startswith("/api/patch/baselines") and method != "GET":
             return False
         return True
     return False
@@ -984,9 +997,10 @@ def _apply_security_and_cache_headers(response):
 @app.route("/")
 def read_root():
     query_tok = (request.args.get("token") or "").strip()
-    if query_tok and hmac.compare_digest(query_tok, NOTEBOOK_SESSION_TOKEN):
+    ident = _authenticate_token(query_tok)
+    if ident is not None:
         resp = redirect("/")
-        return _set_session_cookie(resp)
+        return _set_session_cookie(resp, actor=ident["actor"], role=ident["role"])
     if _has_valid_session_cookie() or _has_valid_header_token():
         return render_template("index.html", cf_csrf_token=CF_CSRF_TOKEN)
     return render_template("login.html", error=None)

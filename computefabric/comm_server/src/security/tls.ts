@@ -13,7 +13,9 @@ export interface ServerBundle {
  * Create an HTTPS (optionally mTLS) server when CF_TLS_CERT and CF_TLS_KEY are configured,
  * otherwise fall back to standard HTTP so local single-user installs stay zero-config.
  */
-export function createHttpOrHttpsServer(app: Express): ServerBundle {
+export function createHttpOrHttpsServer(
+  handler: Express | http.RequestListener
+): ServerBundle {
   const certPath = (process.env.CF_TLS_CERT || '').trim();
   const keyPath = (process.env.CF_TLS_KEY || '').trim();
   const caPath = (process.env.CF_TLS_CA || '').trim();
@@ -33,14 +35,14 @@ export function createHttpOrHttpsServer(app: Express): ServerBundle {
       tlsOptions.rejectUnauthorized = true;
     }
     return {
-      server: https.createServer(tlsOptions, app),
+      server: https.createServer(tlsOptions, handler),
       isTls: true,
       mtlsRequired,
     };
   }
 
   return {
-    server: http.createServer(app),
+    server: http.createServer(handler),
     isTls: false,
     mtlsRequired: false,
   };

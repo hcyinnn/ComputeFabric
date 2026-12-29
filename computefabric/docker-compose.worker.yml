@@ -24,6 +24,10 @@ services:
       CF_MAX_CONCURRENT_TASKS: "${CF_MAX_CONCURRENT_TASKS:-2}"
       CF_GPU_PER_TASK: "${CF_GPU_PER_TASK:-0}"
       CF_PINNED_HEAD_ID: "${CF_PINNED_HEAD_ID:-}"
+      CF_TLS_CA: "${CF_TLS_CA:-}"
+      CF_TLS_CERT: "${CF_TLS_CERT:-}"
+      CF_TLS_KEY: "${CF_TLS_KEY:-}"
+      CF_MTLS_REQUIRED: "${CF_MTLS_REQUIRED:-false}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     deploy:

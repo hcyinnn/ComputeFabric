@@ -27,6 +27,15 @@ services:
       CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:?Set a strong CF_CLUSTER_TOKEN in .env (e.g. openssl rand -hex 32)}"
       CF_CLUSTER_NAME: "${CF_CLUSTER_NAME:-ComputeFabric-LAN}"
       ENABLE_LAN_DISCOVERY: "${ENABLE_LAN_DISCOVERY:-false}"
+      CF_BLOB_DIR: "${CF_BLOB_DIR:-/app/data/blobs}"
+      CF_BLOB_MAX_GB: "${CF_BLOB_MAX_GB:-10}"
+      CF_ARTIFACT_STORE_S3_URL: "${CF_ARTIFACT_STORE_S3_URL:-}"
+      CF_TLS_CERT: "${CF_TLS_CERT:-}"
+      CF_TLS_KEY: "${CF_TLS_KEY:-}"
+      CF_TLS_CA: "${CF_TLS_CA:-}"
+      CF_MTLS_REQUIRED: "${CF_MTLS_REQUIRED:-false}"
+      CF_RUNPOD_API_KEY: "${CF_RUNPOD_API_KEY:-}"
+      CF_VAST_API_KEY: "${CF_VAST_API_KEY:-}"
     volumes:
       - comm_data:/app/data
       - ./ComputeAgent/src:/app/ComputeAgent/src:ro
@@ -49,6 +58,9 @@ services:
       COMM_SERVER_PUBLIC_PORT: "8000"
       CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:?Set a strong CF_CLUSTER_TOKEN in .env}"
       CF_NOTEBOOK_TOKEN: "${CF_NOTEBOOK_TOKEN:-}"
+      CF_DEVELOPER_TOKENS: "${CF_DEVELOPER_TOKENS:-}"
+      CF_VIEWER_TOKENS: "${CF_VIEWER_TOKENS:-}"
+      CF_RBAC_USERS: "${CF_RBAC_USERS:-}"
       CF_ALLOW_UNSAFE_PICKLE: "${CF_ALLOW_UNSAFE_PICKLE:-false}"
       CF_WORKSPACE_DIR: "/workspace"
       FLASK_DEBUG: "false"

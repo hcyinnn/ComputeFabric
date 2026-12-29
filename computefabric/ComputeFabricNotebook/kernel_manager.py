@@ -318,13 +318,36 @@ def _raise_keyboard_interrupt_in_thread(tid: int) -> bool:
     return True
 
 
+_IPYTHON_INTERNAL_KEYS = {"_", "_i", "_ii", "_iii", "_ih", "_oh", "_dh", "_sh"}
+
+
+def _is_internal_debug_var(name: str, val, is_module_frame: bool, skip_objects=()) -> bool:
+    if not isinstance(name, str) or name.startswith("__") or name in _SKIP_KEYS:
+        return True
+    if name in _IPYTHON_INTERNAL_KEYS:
+        return True
+    if name.startswith("_") and (
+        is_module_frame
+        or name[1:].isdigit()
+        or (name.startswith("_i") and name[2:].isdigit())
+    ):
+        return True
+    if isinstance(val, _SKIP_TYPES):
+        return True
+    for obj in skip_objects:
+        if val is obj:
+            return True
+    return False
+
+
 class CellDebugger(bdb.Bdb):
     """Interactive single-cell step/breakpoint debugger backed by Python bdb."""
 
-    def __init__(self, target_filename: str, breakpoints: list):
+    def __init__(self, target_filename: str, breakpoints: list, skip_objects=()):
         super().__init__()
         self.target_filename = target_filename
         self.requested_breakpoints = sorted({int(b) for b in (breakpoints or []) if int(b) > 0})
+        self._skip_objects = tuple(skip_objects or ())
         self.command_queue = queue.Queue()
         self.paused = False
         self.finished = False
@@ -371,8 +394,9 @@ class CellDebugger(bdb.Bdb):
         self.stack = frames
 
         locs = []
-        for k, v in list(frame.f_locals.items()):
-            if k.startswith("__") or k in _SKIP_KEYS or isinstance(v, _SKIP_TYPES):
+        is_module_frame = frame.f_code.co_name == "<module>"
+        for k, v in sorted(frame.f_locals.items()):
+            if _is_internal_debug_var(k, v, is_module_frame, self._skip_objects):
                 continue
             info = _format_var_preview(v)
             locs.append({"name": k, **info})
@@ -901,7 +925,7 @@ class KernelSession:
         """Start an interactive breakpoint debug session on a single cell's code."""
         self.stop_debug()
         filename = f"<cell-debug-{uuid.uuid4().hex[:6]}>"
-        dbg = CellDebugger(filename, breakpoints)
+        dbg = CellDebugger(filename, breakpoints, skip_objects=(self.cf_runtime,))
         self.active_debugger = dbg
 
         def _runner():

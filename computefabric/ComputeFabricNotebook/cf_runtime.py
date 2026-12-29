@@ -609,8 +609,22 @@ class ComputeFabricRuntime:
             else:
                 shard_refs.append(self.put_blob(item))
 
+        try:
+            workers = self.cluster_info()
+        except Exception:
+            workers = []
+
+        if not workers and fallback_local and not checkpoint_id:
+            print("[cf.map_parquet] No worker containers connected; executing locally.", flush=True)
+            return [fn(self.get_blob(ref)) for ref in shard_refs]
+
         def _run_parquet_shard(shard_ref):
-            local_file = cf.get_blob(shard_ref)
+            import builtins as _builtins
+
+            local_cf = getattr(_builtins, "cf", None)
+            if local_cf is None:
+                raise RuntimeError("ComputeFabric worker runtime `cf` is unavailable in this execution context")
+            local_file = local_cf.get_blob(shard_ref)
             return fn(local_file)
 
         return self.map(
@@ -618,7 +632,7 @@ class ComputeFabricRuntime:
             shard_refs,
             chunk_size=1,
             timeout=timeout,
-            fallback_local=fallback_local,
+            fallback_local=False,
             checkpoint_id=checkpoint_id,
         )
 

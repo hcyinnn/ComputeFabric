@@ -115,9 +115,22 @@ function allowDiscoverRequest(ip: string): boolean {
 
 const app = express();
 const largeJson = express.json({ limit: '16mb' });
+const standardJson = express.json({ limit: '2mb' });
 app.use(['/execute', '/distribute/batch', '/vars/batch', '/patch/apply'], largeJson);
-app.use(express.json({ limit: '2mb' }));
-const serverBundle = createHttpOrHttpsServer(app);
+// Skip JSON body parsing on raw binary blob PUT uploads so .json files stream intact
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.method === 'PUT' && req.path.startsWith('/blobs/')) {
+    next();
+    return;
+  }
+  standardJson(req, res, next);
+});
+// When single-port gateway is enabled, keep internal loopback PORT plain HTTP for Notebook proxy
+// and terminate TLS/mTLS on the external PUBLIC_PORT gateway; otherwise terminate TLS on PORT.
+const serverBundle =
+  PUBLIC_PORT && NOTEBOOK_UPSTREAM_URL
+    ? { server: http.createServer(app), isTls: false, mtlsRequired: false }
+    : createHttpOrHttpsServer(app);
 const server = serverBundle.server;
 const wss = new WebSocket.Server({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
@@ -3604,12 +3617,22 @@ app.post('/blobs', authMiddleware, async (req: Request, res: Response) => {
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     const name = String(req.headers['x-cf-blob-name'] || req.query.name || '').trim() || undefined;
     const expectedSha256 = String(req.headers['x-cf-sha256'] || req.query.sha256 || '').trim() || undefined;
-    if (ct.includes('application/json') && req.body && typeof req.body.dataB64 === 'string') {
-      const buf = Buffer.from(req.body.dataB64, 'base64');
-      const meta = blobStore.putBuffer(buf, {
-        expectedSha256: req.body.expectedSha256 || expectedSha256,
-        name: req.body.name || name,
-        mimeType: req.body.mimeType || 'application/octet-stream',
+    if (ct.includes('application/json') && req.body && typeof req.body === 'object') {
+      if (typeof req.body.dataB64 === 'string') {
+        const buf = Buffer.from(req.body.dataB64, 'base64');
+        const meta = blobStore.putBuffer(buf, {
+          expectedSha256: req.body.expectedSha256 || expectedSha256,
+          name: req.body.name || name,
+          mimeType: req.body.mimeType || 'application/octet-stream',
+        });
+        res.json({ status: 'success', blob: meta });
+        return;
+      }
+      const rawBuf = Buffer.from(JSON.stringify(req.body), 'utf8');
+      const meta = blobStore.putBuffer(rawBuf, {
+        expectedSha256,
+        name: name || 'payload.json',
+        mimeType: 'application/json',
       });
       res.json({ status: 'success', blob: meta });
       return;
@@ -3788,7 +3811,9 @@ async function stopCloudNodeNow(cloudId: string, reason: 'idle' | 'manual') {
   }
   for (const [nid, n] of Object.entries(nodes)) {
     if (n.cloudId === cloudId) {
-      drainingNodes.add(nid);
+      rejectActiveTasksForNode(nid, 'NODE_STOPPED');
+      rejectPendingOpsForNode(nid, 'NODE_STOPPED');
+      drainingNodes.delete(nid);
       try {
         n.ws.close();
       } catch {
@@ -3956,10 +3981,8 @@ app.post('/cloud-burst/trigger', authMiddleware, async (req: Request, res: Respo
 
     resetHookCooldown(cloudRec.id);
     if (hasActiveHooks(cloudRec.hooks)) {
-      const hookRes = await runCloudNodeHooks(cloudRec, { force: true, event: 'manual' });
-      if (hookRes.wsUrl && hookRes.wsUrl !== cloudRec.wsUrl) {
-        cloudRec = store.updateCloudNodeConfig(cloudRec.id, { wsUrl: hookRes.wsUrl }) || cloudRec;
-      }
+      const applied = await applyCloudHooksAndUpdate(cloudRec, { force: true, event: 'manual' });
+      cloudRec = applied.record;
     }
 
     if (cloudRec.wsUrl) {
@@ -4043,7 +4066,7 @@ function startSinglePortGateway() {
   if (!PUBLIC_PORT || !NOTEBOOK_UPSTREAM_URL) return;
 
   const upstream = new URL(NOTEBOOK_UPSTREAM_URL);
-  const gatewayServer = http.createServer((req, res) => {
+  const gatewayBundle = createHttpOrHttpsServer((req: http.IncomingMessage, res: http.ServerResponse) => {
     const reqUrl = req.url || '/';
     if (req.method === 'GET' && (reqUrl === '/_cf/discover' || reqUrl.startsWith('/_cf/discover?'))) {
       if (!allowDiscoverRequest(req.socket.remoteAddress || 'unknown')) {
@@ -4134,9 +4157,13 @@ function startSinglePortGateway() {
     req.pipe(proxyReq, { end: true });
   });
 
+  const gatewayServer = gatewayBundle.server;
   attachWsUpgrade(gatewayServer);
   gatewayServer.listen(PUBLIC_PORT, PUBLIC_HOST, () => {
-    console.log(`Single-port gateway listening on ${PUBLIC_HOST}:${PUBLIC_PORT} -> ${NOTEBOOK_UPSTREAM_URL}`);
+    const proto = gatewayBundle.isTls ? 'HTTPS' : 'HTTP';
+    console.log(
+      `Single-port gateway (${proto}${gatewayBundle.mtlsRequired ? '+mTLS' : ''}) listening on ${PUBLIC_HOST}:${PUBLIC_PORT} -> ${NOTEBOOK_UPSTREAM_URL}`
+    );
   });
 }
 

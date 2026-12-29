@@ -159,6 +159,139 @@ class TestComputeFabricAppLauncher(unittest.TestCase):
                 os.environ["CF_NODE_BIN"] = orig_node_bin
             shutil.rmtree(fake_root, ignore_errors=True)
 
+    def test_05_clean_startup_variables_same_origin_cell_run_and_stale_restart(self):
+        import json
+        import sqlite3
+
+        # Pre-seed SQLite DB with stale variables (including cloudpickle) + persistent parameter
+        db_path = os.path.join(self.tmp_data, "computefabric.db")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS globals (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS global_imports (
+                    statement TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS parameters (
+                    name TEXT PRIMARY KEY,
+                    value_stored TEXT NOT NULL,
+                    is_secret INTEGER NOT NULL DEFAULT 0,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    description TEXT DEFAULT '',
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO globals (key, value, updated_at) VALUES (?, ?, ?)",
+                ("stale_var", '{"__cf_type__":"cloudpickle","__cf_data__":"gAWVBQAAAAAAAACMA2JhZJQ."}', 1000),
+            )
+            conn.execute(
+                "INSERT INTO globals (key, value, updated_at) VALUES (?, ?, ?)",
+                ("old_num", "99999", 1000),
+            )
+            conn.execute(
+                "INSERT INTO global_imports (statement, created_at) VALUES (?, ?)",
+                ("import math", 1000),
+            )
+            conn.execute(
+                "INSERT INTO parameters (name, value_stored, is_secret, scope, description, updated_at) VALUES (?, ?, 0, 'global', '', 1000)",
+                ("KEEP_ME", "persisted-value"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        preferred = 19820
+        info = start_app(
+            preferred_port=preferred,
+            workspace_dir=self.tmp_ws,
+            data_dir=self.tmp_data,
+            open_browser=False,
+            wait_timeout=25.0,
+        )
+        self.assertFalse(info["reused"])
+        pub_port = info["publicPort"]
+        nb_token = info["notebookToken"]
+        origin = f"http://localhost:{pub_port}"
+
+        # Allow notebook WS registration to complete
+        time.sleep(0.5)
+
+        # 1) Fresh startup must have ZERO stale/random variables in Variables & Debug
+        var_req = urllib.request.Request(
+            f"http://localhost:{pub_port}/api/variables?sessionId=default",
+            headers={"X-CF-Notebook-Token": nb_token, "Origin": origin},
+        )
+        with urllib.request.urlopen(var_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            vdata = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(vdata.get("variables"), [], f"Unexpected stale variables on boot: {vdata}")
+
+        # 2) Creating a new notebook session and running a cell via gateway with Origin header must succeed (no 403)
+        sess_req = urllib.request.Request(
+            f"http://localhost:{pub_port}/api/sessions",
+            data=json.dumps({"name": "Fresh.ipynb", "kernelName": "python3"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-CF-Notebook-Token": nb_token,
+                "Origin": origin,
+            },
+        )
+        with urllib.request.urlopen(sess_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 201)
+            sid = json.loads(resp.read().decode("utf-8"))["session"]["sessionId"]
+
+        exec_req = urllib.request.Request(
+            f"http://localhost:{pub_port}/api/execute",
+            data=json.dumps({"code": "val = 6 * 7\nprint(val)", "sessionId": sid}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-CF-Notebook-Token": nb_token,
+                "Origin": origin,
+            },
+        )
+        with urllib.request.urlopen(exec_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            edata = json.loads(resp.read().decode("utf-8"))
+        self.assertIsNone(edata.get("error"))
+        self.assertEqual(edata.get("output", "").strip(), "42")
+
+        # 3) Persistent SSM parameters in SQLite must survive ephemeral session cleanup
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute("SELECT value_stored FROM parameters WHERE name = 'KEEP_ME'").fetchone()
+            self.assertEqual(row[0], "persisted-value")
+        finally:
+            conn.close()
+
+        # 4) Stale codeFingerprint in runtime.json must trigger a clean restart instead of reusing outdated server
+        rt_file = os.path.join(self.tmp_data, "runtime.json")
+        with open(rt_file, "r", encoding="utf-8") as fh:
+            rt = json.load(fh)
+        rt["codeFingerprint"] = "outdated-fingerprint-000"
+        with open(rt_file, "w", encoding="utf-8") as fh:
+            json.dump(rt, fh)
+
+        info_restarted = start_app(
+            preferred_port=preferred,
+            workspace_dir=self.tmp_ws,
+            data_dir=self.tmp_data,
+            open_browser=False,
+            wait_timeout=25.0,
+        )
+        self.assertFalse(info_restarted["reused"])
+        self.assertNotEqual(info_restarted["notebookPid"], info["notebookPid"])
+        self.assertNotEqual(info_restarted["commPid"], info["commPid"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

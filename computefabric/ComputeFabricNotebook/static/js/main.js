@@ -37,8 +37,45 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof initWorkbench === 'function') initWorkbench();
     pollAgents();
     connectCommServer();
+    initRbacIdentity();
     setInterval(pollAgents, 10000);
 });
+
+window.cfCurrentAuth = { role: 'admin', actor: 'admin', rbacEnabled: false };
+
+async function initRbacIdentity() {
+    try {
+        const res = await fetch('/api/auth/whoami');
+        if (!res.ok) return;
+        const data = await res.json();
+        window.cfCurrentAuth = data;
+        const badge = document.getElementById('rbac-role-badge');
+        if (badge && data.role && data.role !== 'admin') {
+            const label = data.role === 'viewer'
+                ? `${data.actor || 'viewer'} · Read-Only`
+                : `${data.actor || 'developer'} · ${data.role}`;
+            badge.textContent = label;
+            badge.classList.remove('hidden');
+            badge.title = `Signed in as ${data.actor || data.role} (role: ${data.role})`;
+            if (data.role === 'viewer') {
+                badge.style.borderColor = 'rgba(245, 158, 11, 0.5)';
+                badge.style.color = '#f59e0b';
+            }
+        }
+        if (data.role === 'viewer') {
+            document.body.classList.add('cf-role-viewer');
+            const runBtn = document.querySelector('.tb-btn-run');
+            if (runBtn) {
+                runBtn.disabled = true;
+                runBtn.title = 'Disabled in Viewer (read-only) mode';
+            }
+            const shutdownBtn = document.querySelector('button[onclick="actionShutdownServer()"]');
+            if (shutdownBtn) shutdownBtn.disabled = true;
+        }
+    } catch {
+        // non-fatal
+    }
+}
 
 // ── Theme & Menus ──────────────────────────────────────────────────────────
 

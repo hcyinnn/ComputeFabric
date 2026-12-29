@@ -156,6 +156,26 @@ class TestBlobsParquetAndTorchrun(unittest.TestCase):
         res = self.rt.map_parquet(shard_dir, _sum_shard, checkpoint_id="pq-ckpt-1", timeout=25)
         self.assertEqual([r["total"] for r in res], [6, 9, 12])
 
+        # Verify uploading a .json file via put_blob (Content-Type: application/json) streams intact without hanging
+        json_file = os.path.join(self.tmp_dir, "metrics_config.json")
+        json_payload = json.dumps({"lr": 0.001, "epochs": 25}).encode("utf-8")
+        with open(json_file, "wb") as fh:
+            fh.write(json_payload)
+        meta_json = self.rt.put_blob(json_file)
+        self.assertEqual(meta_json["sha256"], hashlib.sha256(json_payload).hexdigest())
+        json_downloaded = self.rt.get_blob(meta_json["sha256"])
+        with open(json_downloaded, "rb") as fh:
+            self.assertEqual(fh.read(), json_payload)
+
+        # Verify map_parquet local fallback (0 online workers) runs cleanly without NameError
+        orig_cluster_info = self.rt.cluster_info
+        try:
+            self.rt.cluster_info = lambda: []
+            local_res = self.rt.map_parquet(shard_dir, _sum_shard, timeout=25)
+            self.assertEqual([r["total"] for r in local_res], [6, 9, 12])
+        finally:
+            self.rt.cluster_info = orig_cluster_info
+
     def test_03_torchrun_coordinator_sets_distributed_rank_env(self):
         script = """
 import json, os

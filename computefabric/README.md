@@ -1,15 +1,15 @@
 # ComputeFabric
 
-**The Distributed LAN Computing Swarm** — run a containerized Notebook + Coordinator on a Head Computer and pool CPU/RAM compute from containerized worker laptops on the same network.
+**Local-First Distributed Python Notebook & Cloud/LAN GPU Swarm** — run an offline-capable Python notebook on your laptop (Windows `.exe`, macOS `.dmg`, Linux `.run`/`.deb`, or Docker) and pool CPU, RAM, and GPU compute from nearby computers and multi-cloud VMs with zero platform fees.
 
 ---
 
 ## Architecture
 
-1. **Head Computer** ([docker-compose.head.yml](docker-compose.head.yml)):
-   - **Single-port LAN entry (`:8000`)**: `comm_server` exposes one port (`8000`) serving both the Notebook UI (proxied internally to `notebook:8000`) and WebSocket connections for browsers and workers, backed by an embedded **SQLite** state store (`comm_data` volume).
-2. **Worker Computers** ([docker-compose.worker.yml](docker-compose.worker.yml)):
-   - **ComputeAgent** (`ComputeAgent/Dockerfile`): Outbound-only CPU-first Python 3.11 container (`ProcessPoolExecutor` concurrency + live telemetry). **Zero inbound ports** are exposed on worker laptops.
+1. **Head Computer** (Desktop Setup or [docker-compose.head.yml](docker-compose.head.yml)):
+   - **Single-port entry (`:18780` Desktop / `:8000` Docker)**: `comm_server` (Node.js + Express + `ws` + SQLite WAL) serves both the Notebook UI and WebSocket cluster control plane, plus Experiment Tracking, Batch Checkpoints, Content-Addressed Blobs, Cloud Idle Auto-Stop, and a SHA-256 Hash-Chained Audit Log.
+2. **Worker Computers** (Cloud Agent `.run`/`.deb`/`.whl`/`npm` or [docker-compose.worker.yml](docker-compose.worker.yml)):
+   - **ComputeAgent**: Self-healing supervised Python worker (`ProcessPoolExecutor` concurrency + GPU pinning + live telemetry). **Zero inbound ports** required on LAN workers.
 
 ---
 

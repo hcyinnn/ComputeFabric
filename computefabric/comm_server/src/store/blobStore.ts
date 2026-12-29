@@ -127,6 +127,9 @@ export class LocalBlobStore {
     let total = 0;
 
     try {
+      if ((stream as any).readableEnded) {
+        throw new Error('Request stream already consumed before blob upload');
+      }
       await new Promise<void>((resolve, reject) => {
         const ws = fs.createWriteStream(tmp, { mode: 0o600 });
         let settled = false;
@@ -145,7 +148,10 @@ export class LocalBlobStore {
             return;
           }
           hash.update(b);
-          ws.write(b);
+          if (!ws.write(b)) {
+            stream.pause();
+            ws.once('drain', () => stream.resume());
+          }
         });
         stream.on('error', fail);
         ws.on('error', fail);

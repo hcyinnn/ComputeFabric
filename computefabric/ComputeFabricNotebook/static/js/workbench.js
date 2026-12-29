@@ -1190,25 +1190,64 @@ async function refreshCheckpointsSidebar() {
     if (!listEl) return;
     const key = getActiveNotebookKey();
     try {
-        const res = await fetch(`/api/checkpoints?notebookKey=${encodeURIComponent(key)}`);
+        const [res, batchRes] = await Promise.all([
+            fetch(`/api/checkpoints?notebookKey=${encodeURIComponent(key)}`),
+            fetch('/api/batches?limit=12').catch(() => null),
+        ]);
         const data = await res.json();
         const cps = data.checkpoints || [];
-        if (cps.length === 0) {
-            listEl.innerHTML = '<div class="sidebar-empty">No checkpoints yet. Click "+ Checkpoint" to save a snapshot.</div>';
-            return;
+        let batches = [];
+        if (batchRes && batchRes.ok) {
+            try {
+                const bd = await batchRes.json();
+                batches = bd.batches || [];
+            } catch {
+                batches = [];
+            }
         }
-        listEl.innerHTML = cps.map(cp => `
-            <div class="checkpoint-row">
-                <div class="checkpoint-info">
-                    <div class="checkpoint-label">${escapeHtml(cp.label)}</div>
-                    <div class="checkpoint-meta">${cp.cellCount} cells &middot; ${escapeHtml((cp.createdAt || '').replace('T', ' ').slice(0, 19))}</div>
+
+        let html = '';
+        if (cps.length === 0) {
+            html += '<div class="sidebar-empty">No notebook checkpoints yet. Click "+ Checkpoint" to save a snapshot.</div>';
+        } else {
+            html += cps.map(cp => `
+                <div class="checkpoint-row">
+                    <div class="checkpoint-info">
+                        <div class="checkpoint-label">${escapeHtml(cp.label)}</div>
+                        <div class="checkpoint-meta">${cp.cellCount} cells &middot; ${escapeHtml((cp.createdAt || '').replace('T', ' ').slice(0, 19))}</div>
+                    </div>
+                    <div class="checkpoint-actions">
+                        <button type="button" class="mini-btn" onclick="revertToCheckpoint('${escapeHtml(cp.id)}')">Revert</button>
+                        <button type="button" class="mini-icon-btn danger" onclick="deleteCheckpointItem('${escapeHtml(cp.id)}')">&times;</button>
+                    </div>
                 </div>
-                <div class="checkpoint-actions">
-                    <button type="button" class="mini-btn" onclick="revertToCheckpoint('${escapeHtml(cp.id)}')">Revert</button>
-                    <button type="button" class="mini-icon-btn danger" onclick="deleteCheckpointItem('${escapeHtml(cp.id)}')">&times;</button>
-                </div>
-            </div>
-        `).join('');
+            `).join('');
+        }
+
+        if (batches.length > 0) {
+            html += `<div style="margin:12px 0 6px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);">Distributed Batch Checkpoints</div>`;
+            html += batches.map(b => {
+                const statusColor = b.status === 'completed' ? 'var(--accent-green, #22c55e)'
+                    : (b.status === 'failed' ? 'var(--accent-red, #ef4444)' : 'var(--accent-blue, #3b82f6)');
+                const pct = b.totalShards > 0 ? Math.round((b.completedShards / b.totalShards) * 100) : 0;
+                const copyCmd = `cf.map(fn, items, batch_id=${JSON.stringify(b.batchId)})`;
+                return `
+                    <div class="checkpoint-row">
+                        <div class="checkpoint-info">
+                            <div class="checkpoint-label" style="display:flex;align-items:center;gap:6px;">
+                                <span style="font-family:var(--font-mono);font-size:11px;">${escapeHtml(b.batchId)}</span>
+                                <span style="font-size:10px;color:${statusColor};font-weight:600;">${escapeHtml(b.status)}</span>
+                            </div>
+                            <div class="checkpoint-meta">${b.completedShards}/${b.totalShards} shards (${pct}%)${b.failedShards ? ` &middot; ${b.failedShards} failed` : ''}</div>
+                        </div>
+                        <div class="checkpoint-actions">
+                            <button type="button" class="mini-btn" onclick="navigator.clipboard && navigator.clipboard.writeText(${cfJsArg(copyCmd)}).then(() => showToast('Copied resume snippet', 'success'))" title="Copy cf.map() resume snippet">Resume</button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+        listEl.innerHTML = html;
     } catch {
         listEl.innerHTML = '<div class="sidebar-empty">Failed to load checkpoints.</div>';
     }

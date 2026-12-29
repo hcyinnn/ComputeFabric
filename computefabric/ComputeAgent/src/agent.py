@@ -6,6 +6,7 @@ import gc
 import hashlib
 import hmac
 import ipaddress
+import math
 import multiprocessing
 import queue
 import re
@@ -150,25 +151,37 @@ def _is_cacheable(key: str, val) -> bool:
 
 
 def _serialize(val):
-    """Serialize a Python value into a JSON-safe typed envelope."""
-    if isinstance(val, (int, float, str, bool, type(None))):
+    """Serialize a Python value into a strict RFC-8259 JSON-safe typed envelope."""
+    if isinstance(val, (int, str, bool, type(None))):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__cf_type__": "float", "__cf_data__": "nan"}
+        if math.isinf(val):
+            return {"__cf_type__": "float", "__cf_data__": "inf" if val > 0 else "-inf"}
         return val
     if isinstance(val, list):
         try:
-            json.dumps(val)
+            json.dumps(val, allow_nan=False)
             return val
         except (TypeError, ValueError):
             return {"__cf_type__": "list", "__cf_data__": [_serialize(x) for x in val]}
 
     if isinstance(val, dict):
         try:
-            json.dumps(val)
+            json.dumps(val, allow_nan=False)
             return val
         except (TypeError, ValueError):
             return {
                 "__cf_type__": "dict",
                 "__cf_data__": {str(k): _serialize(v) for k, v in val.items()},
             }
+
+    if isinstance(val, tuple):
+        return {"__cf_type__": "tuple", "__cf_data__": [_serialize(x) for x in val]}
+
+    if isinstance(val, set):
+        return {"__cf_type__": "set", "__cf_data__": [_serialize(x) for x in val]}
 
     try:
         import pandas as pd
@@ -236,6 +249,15 @@ def _deserialize(val):
 
     cf_type = val["__cf_type__"]
     cf_data = val.get("__cf_data__")
+
+    if cf_type == "float":
+        if cf_data == "nan":
+            return float("nan")
+        if cf_data == "inf":
+            return float("inf")
+        if cf_data == "-inf":
+            return float("-inf")
+        return cf_data
 
     if cf_type == "dataframe":
         try:
@@ -1550,10 +1572,17 @@ def _start_server_mode():
     bind_host = LISTEN_HOST
     tls_cert = os.getenv("CF_TLS_CERT", "").strip()
     tls_key = os.getenv("CF_TLS_KEY", "").strip()
+    tls_ca = os.getenv("CF_TLS_CA", "").strip()
+    mtls_req = os.getenv("CF_MTLS_REQUIRED", "false").strip().lower() == "true"
     ssl_ctx = None
     if tls_cert and tls_key:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        if tls_ca:
+            ssl_ctx.load_verify_locations(cafile=tls_ca)
+        if mtls_req:
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
     scheme = "wss" if ssl_ctx else "ws"
     agent_log(f"[Server Mode] Listening for Head connection on {scheme}://{bind_host}:{LISTEN_PORT}")
 
@@ -1691,7 +1720,20 @@ def start_agent():
                 on_error=on_error,
                 on_close=on_close,
             )
-            ws.run_forever(ping_interval=15, ping_timeout=10)
+            sslopt = {}
+            if str(state.server_url).startswith("wss://"):
+                import ssl as _ssl
+
+                tls_ca = os.getenv("CF_TLS_CA", "").strip()
+                tls_cert = os.getenv("CF_TLS_CERT", "").strip()
+                tls_key = os.getenv("CF_TLS_KEY", "").strip()
+                if tls_ca:
+                    sslopt["ca_certs"] = tls_ca
+                    sslopt["cert_reqs"] = _ssl.CERT_REQUIRED
+                if tls_cert and tls_key:
+                    sslopt["certfile"] = tls_cert
+                    sslopt["keyfile"] = tls_key
+            ws.run_forever(ping_interval=15, ping_timeout=10, sslopt=sslopt or None)
         except Exception as e:
             agent_log(f"Agent error: {e}")
 

@@ -285,6 +285,39 @@ print("CLOUDPICKLE_BLOCKED_OK")
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("CLOUDPICKLE_BLOCKED_OK", res.stdout)
 
+    def test_worker_serialize_roundtrips_special_floats_tuple_and_set(self):
+        probe_code = r"""
+import math, os, sys
+sys.path.insert(0, os.environ["CF_AGENT_SRC_PROBE"])
+import agent
+
+sample = {
+    "nan": float("nan"),
+    "inf": float("inf"),
+    "ninf": float("-inf"),
+    "tup": (1, "two", 3.5),
+    "st": {10, 20},
+}
+encoded = agent._serialize(sample)
+decoded = agent._deserialize(encoded)
+assert math.isnan(decoded["nan"]), decoded
+assert math.isinf(decoded["inf"]) and decoded["inf"] > 0, decoded
+assert math.isinf(decoded["ninf"]) and decoded["ninf"] < 0, decoded
+assert decoded["tup"] == (1, "two", 3.5), decoded
+assert decoded["st"] == {10, 20}, decoded
+print("AGENT_SERIALIZE_ROUNDTRIP_OK")
+"""
+        env = {**os.environ, "CF_AGENT_SRC_PROBE": AGENT_SRC_DIR}
+        res = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("AGENT_SERIALIZE_ROUNDTRIP_OK", res.stdout)
+
     def test_checkpoint_path_traversal_blocked(self):
         from workspace_manager import WorkspaceManager
 
