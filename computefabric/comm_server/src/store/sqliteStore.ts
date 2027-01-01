@@ -80,7 +80,7 @@ function decryptSecret(stored: string, key: Buffer, legacyKey?: Buffer | null): 
 }
 
 export interface CloudNodeHooks {
-  provider?: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'custom';
+  provider?: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'lambda' | 'gce' | 'custom';
   instanceId?: string;
   providerId?: string;
   region?: string;
