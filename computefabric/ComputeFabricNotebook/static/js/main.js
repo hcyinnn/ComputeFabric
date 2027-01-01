@@ -2031,7 +2031,9 @@ function openCloudHooksModal(cloudId) {
                         <option value="none" ${provider === 'none' ? 'selected' : ''}>None (Static URL)</option>
                         <option value="aws-ec2" ${provider === 'aws-ec2' ? 'selected' : ''}>AWS EC2 (Resolve IP &amp; Stop/Terminate via AWS CLI)</option>
                         <option value="runpod" ${provider === 'runpod' ? 'selected' : ''}>RunPod (API Stop/Terminate via RUNPOD_API_KEY)</option>
-                        <option value="vastai" ${provider === 'vastai' ? 'selected' : ''}>Vast.ai (API Stop/Destroy via VAST_API_KEY)</option>
+                        <option value="lambda" ${provider === 'lambda' ? 'selected' : ''}>Lambda Labs (API Terminate via LAMBDA_API_KEY)</option>
+                                <option value="gce" ${provider === 'gce' ? 'selected' : ''}>Google Cloud GCE (gcloud CLI Stop/Delete)</option>
+                                <option value="vastai" ${provider === 'vastai' ? 'selected' : ''}>Vast.ai (API Stop/Destroy via VAST_API_KEY)</option>
                         <option value="custom" ${provider === 'custom' ? 'selected' : ''}>Custom Shell Hook (Resolve / Stop Command)</option>
                     </select>
                 </div>
