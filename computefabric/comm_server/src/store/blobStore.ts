@@ -13,6 +13,45 @@ export interface BlobMeta {
   createdAt: number;
 }
 
+export interface S3Config { endpoint: string; bucket: string; region: string; accessKeyId: string; secretAccessKey: string; }
+
+export function s3ConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S3Config | null {
+  const bucket = (env.CF_S3_BUCKET || '').trim();
+  const accessKeyId = (env.CF_S3_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = (env.CF_S3_SECRET_ACCESS_KEY || '').trim();
+  if (!bucket || !accessKeyId || !secretAccessKey) return null;
+  const region = (env.CF_S3_REGION || 'us-east-1').trim() || 'us-east-1';
+  const endpoint = (env.CF_S3_ENDPOINT || `https://s3.${region}.amazonaws.com`).trim().replace(/\/$/, '');
+  return { endpoint, bucket, region, accessKeyId, secretAccessKey };
+}
+
+function hmac(key: Buffer | string, data: string): Buffer { return crypto.createHmac('sha256', key).update(data).digest(); }
+function sha256Hex(data: string): string { return crypto.createHash('sha256').update(data).digest('hex'); }
+
+export function presignS3Url(cfg: S3Config, method: 'GET' | 'PUT', key: string, expiresIn = 3600, now = new Date()): string {
+  const url = new URL(cfg.endpoint);
+  const canonicalUri = '/' + [cfg.bucket, ...key.split('/')].map(encodeURIComponent).join('/');
+  const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const date = amzDate.slice(0, 8);
+  const scope = `${date}/${cfg.region}/s3/aws4_request`;
+  const params = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${cfg.accessKeyId}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(Math.min(Math.max(1, Math.trunc(expiresIn)), 604800)),
+    'X-Amz-SignedHeaders': 'host',
+  });
+  const canonicalQuery = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  const canonicalRequest = [method, canonicalUri, canonicalQuery, `host:${url.host}`, '', 'host', 'UNSIGNED-PAYLOAD'].join(String.fromCharCode(10));
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join(String.fromCharCode(10));
+  const kDate = hmac('AWS4' + cfg.secretAccessKey, date);
+  const kRegion = hmac(kDate, cfg.region);
+  const kService = hmac(kRegion, 's3');
+  const kSigning = hmac(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+  return `${cfg.endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
 export class LocalBlobStore {
   private readonly rootDir: string;
   private readonly maxBlobBytes: number;
