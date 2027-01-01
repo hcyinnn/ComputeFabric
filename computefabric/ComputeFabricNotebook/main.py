@@ -1810,7 +1810,7 @@ def api_experiment_runs(exp_id):
     if request.method == "POST":
         return _proxy_comm("POST", f"/experiments/{safe_id}/runs", json_body=request.get_json(silent=True) or {})
     limit = request.args.get("limit", "100")
-    return _proxy_comm("GET", f"/experiments/{safe_id}/runs", params={"limit": limit})
+    return _proxy_comm("GET", f"/experiments/{safe_id}/runs", params=_run_query_params())
 
 
 @app.route("/api/experiments/<exp_id>/export", methods=["GET"])
@@ -1831,10 +1831,18 @@ def api_experiment_export(exp_id):
 
 
 @app.route("/api/runs", methods=["GET"])
+def _run_query_params():
+    params = {"limit": request.args.get("limit", "100")}
+    for key in ("experiment", "status", "search", "tag", "offset"):
+        if request.args.get(key):
+            params[key] = request.args.get(key)
+    return params
+
+
 def api_runs_list():
     params = {"limit": request.args.get("limit", "100")}
-    if request.args.get("experiment"):
-        params["experiment"] = request.args.get("experiment")
+    if True:
+        params = _run_query_params()
     return _proxy_comm("GET", "/runs", params=params)
 
 
