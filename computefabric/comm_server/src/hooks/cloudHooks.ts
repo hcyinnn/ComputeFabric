@@ -80,13 +80,17 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
   if (!raw || typeof raw !== 'object') return {};
 
   const rawProvider = String(raw.provider || '').trim().toLowerCase();
-  let provider: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'custom' = 'none';
+  let provider: 'none' | 'aws-ec2' | 'runpod' | 'vastai' | 'lambda' | 'gce' | 'custom' = 'none';
   if (rawProvider === 'aws-ec2' || rawProvider === 'aws') {
     provider = 'aws-ec2';
   } else if (rawProvider === 'runpod') {
     provider = 'runpod';
   } else if (rawProvider === 'vastai' || rawProvider === 'vast') {
     provider = 'vastai';
+  } else if (rawProvider === 'lambda' || rawProvider === 'lambda-labs') {
+    provider = 'lambda';
+  } else if (rawProvider === 'gce' || rawProvider === 'google' || rawProvider === 'gcp') {
+    provider = 'gce';
   } else if (rawProvider === 'custom') {
     provider = 'custom';
   } else if (raw.instanceId) {
@@ -151,12 +155,17 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
       }
       out.securityGroupId = sgId;
     }
-  } else if (provider === 'runpod' || provider === 'vastai') {
+  } else if (provider === 'runpod' || provider === 'vastai' || provider === 'lambda' || provider === 'gce') {
     const pid = String(raw.providerId || raw.instanceId || '').trim();
     if (pid && !/^[A-Za-z0-9._-]{1,64}$/.test(pid)) {
       throw new Error(`Invalid ${provider} instance/pod ID`);
     }
     if (pid) out.providerId = pid;
+    const zone = String(raw.region || raw.zone || '').trim();
+    if (zone) {
+      if (!/^[a-z]+-[a-z]+\d+-[a-z]$/.test(zone)) throw new Error(`Invalid zone: ${zone}`);
+      out.region = zone;
+    }
   } else if (provider === 'custom') {
     if (!isCustomHooksEnabled()) {
       throw new Error('Custom shell hooks are disabled by default (set CF_ENABLE_CUSTOM_HOOKS=true to enable)');
@@ -185,6 +194,7 @@ export function hasActiveHooks(hooks?: CloudNodeHooks | null): boolean {
   if (!hooks) return false;
   if (hooks.provider === 'none') return false;
   if (hooks.provider === 'aws-ec2' && Boolean(hooks.instanceId)) return true;
+  if ((hooks.provider === 'lambda' || hooks.provider === 'gce') && Boolean(hooks.providerId)) return true;
   if (hooks.provider === 'custom' && Boolean(hooks.resolveCmd || hooks.preConnectCmd)) return true;
   return Boolean(hooks.resolveCmd || hooks.preConnectCmd);
 }
@@ -380,6 +390,38 @@ async function resolveAwsEc2Node(
   };
 }
 
+export function isValidProviderId(id: string): boolean { return /^[A-Za-z0-9._-]{1,64}$/.test(id); }
+
+async function resolveLambdaNode(record: CloudNodeRecord, hooks: CloudNodeHooks): Promise<{ wsUrl: string; message: string }> {
+  const id = String(hooks.providerId || '').trim();
+  if (!isValidProviderId(id)) throw new Error(`Invalid Lambda instance ID: ${id}`);
+  const key = (process.env.LAMBDA_API_KEY || '').trim();
+  if (!key) throw new Error('LAMBDA_API_KEY not configured');
+  const resp = await fetch(`https://cloud.lambdalabs.com/api/v1/instances/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${key}` } });
+  if (!resp.ok) throw new Error(`Lambda API HTTP ${resp.status}`);
+  const data: any = await resp.json().catch(() => ({}));
+  const inst = data?.data || {};
+  const ip = inst.ip || '';
+  if (!ip) throw new Error(`Lambda instance ${id} has no IP (status ${inst.status || 'unknown'})`);
+  const wsUrl = parseResolvedEndpoint(ip, record.wsUrl, hooks.wsPort);
+  return { wsUrl, message: `Lambda ${id} -> ${wsUrl}` };
+}
+
+async function resolveGceNode(record: CloudNodeRecord, hooks: CloudNodeHooks): Promise<{ wsUrl: string; message: string }> {
+  const id = String(hooks.providerId || '').trim();
+  if (!isValidProviderId(id)) throw new Error(`Invalid GCE instance name: ${id}`);
+  const zone = String(hooks.region || process.env.GCE_ZONE || '').trim();
+  if (!/^[a-z]+-[a-z]+\d+-[a-z]$/.test(zone)) throw new Error('GCE zone required (hooks.region or GCE_ZONE)');
+  const args = ['compute', 'instances', 'describe', id, '--zone', zone, '--format=json'];
+  if (process.env.GCE_PROJECT) args.push('--project', process.env.GCE_PROJECT);
+  const { stdout } = await execFileAsync('gcloud', args, HOOK_TIMEOUT_MS);
+  const info = JSON.parse(stdout || '{}');
+  const ip = info?.networkInterfaces?.[0]?.accessConfigs?.[0]?.natIP || '';
+  if (!ip) throw new Error(`GCE instance ${id} has no external IP (status ${info?.status || 'unknown'})`);
+  const wsUrl = parseResolvedEndpoint(ip, record.wsUrl, hooks.wsPort);
+  return { wsUrl, message: `GCE ${id} (${zone}) -> ${wsUrl}` };
+}
+
 async function executeHooksInternal(
   record: CloudNodeRecord,
   event: HookEvent
@@ -407,7 +449,15 @@ async function executeHooksInternal(
       const resolved = await resolveAwsEc2Node(record, hooks);
       nextUrl = resolved.wsUrl;
       messages.push(resolved.message);
-    } else if (hooks.resolveCmd && hooks.resolveCmd.trim()) {
+    } else if (hooks.provider === 'lambda' && hooks.providerId) {
+        const resolved = await resolveLambdaNode(record, hooks);
+        nextUrl = resolved.wsUrl;
+        messages.push(resolved.message);
+      } else if (hooks.provider === 'gce' && hooks.providerId) {
+        const resolved = await resolveGceNode(record, hooks);
+        nextUrl = resolved.wsUrl;
+        messages.push(resolved.message);
+      } else if (hooks.resolveCmd && hooks.resolveCmd.trim()) {
       if (!isCustomHooksEnabled()) {
         throw new Error('Custom hooks disabled by CF_ENABLE_CUSTOM_HOOKS=false');
       }
@@ -590,6 +640,24 @@ export async function runCloudNodeStopAction(
       };
     }
 
+    if (hooks.provider === 'lambda' && hooks.providerId) {
+      const key = (process.env.LAMBDA_API_KEY || '').trim();
+      if (!key) return { ok: false, action: 'lambda-terminate', message: 'LAMBDA_API_KEY not configured' };
+      if (!isValidProviderId(hooks.providerId)) return { ok: false, action: 'lambda-terminate', message: 'Invalid Lambda instance ID' };
+      const resp = await fetch('https://cloud.lambdalabs.com/api/v1/instance-operations/terminate', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify({ instance_ids: [hooks.providerId] }) });
+      if (!resp.ok) return { ok: false, action: 'lambda-terminate', message: `Lambda API HTTP ${resp.status}` };
+      return { ok: true, action: 'lambda-terminate', message: `Lambda instance ${hooks.providerId} terminated (${reason})` };
+    }
+    if (hooks.provider === 'gce' && hooks.providerId) {
+      if (!isValidProviderId(hooks.providerId)) return { ok: false, action: 'gce-stop', message: 'Invalid GCE instance name' };
+      const zone = String(hooks.region || process.env.GCE_ZONE || '').trim();
+      if (!/^[a-z]+-[a-z]+\d+-[a-z]$/.test(zone)) return { ok: false, action: 'gce-stop', message: 'GCE zone required' };
+      const sub = action === 'terminate-instance' ? 'delete' : 'stop';
+      const args = ['compute', 'instances', sub, hooks.providerId, '--zone', zone, '--quiet'];
+      if (process.env.GCE_PROJECT) args.push('--project', process.env.GCE_PROJECT);
+      await execFileAsync('gcloud', args, HOOK_TIMEOUT_MS);
+      return { ok: true, action: `gce-${sub}`, message: `GCE instance ${hooks.providerId} ${sub} (${reason})` };
+    }
     if (hooks.stopCmd) {
       if (!isCustomHooksEnabled()) {
         return { ok: false, action: 'custom-stop', message: 'Custom hooks disabled' };
