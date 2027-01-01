@@ -979,6 +979,8 @@ function renderBurstTab() {
                     <select id="ops-burst-provider" class="ops-select">
                         <option value="aws-ec2">AWS EC2</option>
                         <option value="runpod">RunPod</option>
+                            <option value="lambda">Lambda Labs</option>
+                            <option value="gce">Google Cloud GCE</option>
                         <option value="vast-ai">Vast.ai</option>
                         <option value="custom">Custom VM</option>
                     </select>
