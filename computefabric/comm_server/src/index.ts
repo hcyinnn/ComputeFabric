@@ -9,7 +9,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import ITask from './schema/Task';
 import { CloudNodeHooks, CloudNodeRecord, SqliteStateStore } from './store/sqliteStore';
-import { LocalBlobStore } from './store/blobStore';
+import { LocalBlobStore, presignS3Url, s3ConfigFromEnv } from './store/blobStore';
 import { buildAgentBundleTarGz, evaluateNodeCompliance, isValidPackageSpec } from './opsUtils';
 import {
   hasActiveHooks,
@@ -3681,6 +3681,16 @@ app.put('/blobs/:sha256', authMiddleware, async (req: Request<{ sha256: string }
   } catch (err: any) {
     res.status(400).json({ status: 'error', error: String(err?.message || err) });
   }
+});
+
+app.get('/blobs/:sha256/presigned', authMiddleware, (req: Request<{ sha256: string }>, res: Response) => {
+  const sha = String(req.params.sha256 || '').toLowerCase();
+  if (!blobStore.isValidSha256(sha)) return res.status(400).json({ error: 'invalid sha256' });
+  const cfg = s3ConfigFromEnv();
+  if (!cfg) return res.status(501).json({ error: 'S3 not configured; using local blob store', local: true });
+  const method = String(req.query.method || 'GET').toUpperCase() === 'PUT' ? 'PUT' : 'GET';
+  const expiresIn = Math.min(Math.max(60, Number(req.query.expires || 3600) || 3600), 604800);
+  return res.json({ sha256: sha, method, expiresIn, url: presignS3Url(cfg, method, `blobs/${sha}`, expiresIn) });
 });
 
 app.get('/blobs/:sha256', authMiddleware, (req: Request<{ sha256: string }>, res: Response) => {
