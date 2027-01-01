@@ -783,6 +783,9 @@ async function openWorkspaceFile(relPath) {
                 mime: data.mime,
                 encoding: data.encoding,
                 content: data.content,
+            size: data.size,
+            truncated: data.truncated,
+            csvSummary: data.csvSummary,
                 isDirty: false,
             };
             workspaceTabs.push(newTab);
@@ -1417,15 +1420,26 @@ function showNotebookCanvasView() {
     document.getElementById('file-viewer-pane')?.classList.add('hidden');
 }
 
-function renderCsvTableHtml(csvText) {
-    const lines = csvText.trim().split(/\r?\n/).slice(0, 200);
+function renderCsvTableHtml(csvText, page = 0, meta = null) {
+    window._csvPreviewText = csvText;
+    window._csvPreviewMeta = meta;
+    const lines = csvText.trim().split(/\r?\n/);
+    const pageSize = 100;
+    const totalPages = Math.max(1, Math.ceil(Math.max(0, lines.length - 1) / pageSize));
+    page = Math.min(Math.max(0, page), totalPages - 1);
     if (lines.length === 0) return '<div class="sidebar-empty">Empty CSV</div>';
     const parseRow = (line) => line.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
     const headers = parseRow(lines[0]);
-    const rows = lines.slice(1).map(parseRow);
+    const rows = lines.slice(1 + page * pageSize, 1 + (page + 1) * pageSize).map(parseRow);
+    const summary = meta && meta.csvSummary ? meta.csvSummary : null;
+    const totalRows = summary ? summary.totalRows : Math.max(0, lines.length - 1);
+    const columnCount = summary ? summary.columnCount : headers.length;
+    const statsHtml = summary ? summary.columns.map(c => `<span class="var-type">${escapeHtml(c.name)}: nulls ${c.nullCount}${c.min !== null ? `, min ${c.min}, max ${c.max}` : ''}</span>`).join(' ') : '';
+    const headerStrip = `<div class="csv-summary-strip">${totalRows} rows &middot; ${columnCount} columns${meta && meta.size != null ? ` &middot; ${escapeHtml(formatFileSize(meta.size))}` : ''}${meta && meta.truncated ? ' &middot; <strong>Truncated preview</strong>' : ''}<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${statsHtml}</div></div>`;
+    const pager = `<div class="csv-pager"><button type="button" class="mini-btn" ${page <= 0 ? 'disabled' : ''} onclick="this.closest('.csv-table-wrap').outerHTML = renderCsvTableHtml(window._csvPreviewText, ${page - 1}, window._csvPreviewMeta)">Previous</button> Page ${page + 1} of ${totalPages} <button type="button" class="mini-btn" ${page >= totalPages - 1 ? 'disabled' : ''} onclick="this.closest('.csv-table-wrap').outerHTML = renderCsvTableHtml(window._csvPreviewText, ${page + 1}, window._csvPreviewMeta)">Next</button></div>`;
     return `
         <div class="csv-table-wrap">
-            <table class="csv-table">
+            ${headerStrip}${pager}<table class="csv-table">
                 <thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
                 <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody>
             </table>
@@ -1438,7 +1452,7 @@ function renderFileViewerMarkup(tab, isSplit = false) {
         return `<div class="file-image-preview"><img src="data:${escapeHtml(tab.mime)};base64,${tab.content}" alt="${escapeHtml(tab.title)}" /></div>`;
     }
     if (tab.ext === '.csv') {
-        return renderCsvTableHtml(tab.content || '');
+        return renderCsvTableHtml(tab.content || '', 0, tab);
     }
     if (tab.ext === '.json' && isSplit) {
         try {
@@ -1675,6 +1689,9 @@ async function openWorkspaceFileInSplit(relPath, event) {
                 mime: data.mime,
                 encoding: data.encoding,
                 content: data.content,
+            size: data.size,
+            truncated: data.truncated,
+            csvSummary: data.csvSummary,
             };
             workspaceTabs.push(existing);
             renderTabBar();
