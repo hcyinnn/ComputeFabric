@@ -54,3 +54,29 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
           python -m unittest discover -s ComputeFabricNotebook/tests -v
+
+  browser-e2e:
+    runs-on: ubuntu-latest
+    needs: comm-server-build-and-audit
+    defaults:
+      run:
+        working-directory: computefabric
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build CommServer
+        working-directory: computefabric/comm_server
+        run: npm ci && npm run build
+      - name: Install Python dependencies
+        run: pip install -e . pandas
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Run browser E2E suite
+        run: node tests/run_browser_e2e.mjs
