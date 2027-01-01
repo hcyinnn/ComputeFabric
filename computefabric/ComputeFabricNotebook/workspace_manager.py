@@ -4,6 +4,8 @@ for ComputeFabric Notebook.
 """
 
 import base64
+import csv
+import io
 import datetime
 import glob
 import html as html_mod
@@ -90,6 +92,35 @@ def browse_host_directories(target_path: str = "", include_hidden: bool = False)
         "directories": dirs,
         "roots": quick_roots,
     }
+
+
+def summarize_csv(text: str, delimiter: str = ",") -> dict:
+    rows = [r for r in csv.reader(io.StringIO(text or ""), delimiter=delimiter) if r]
+    if not rows:
+        return {"totalRows": 0, "columnCount": 0, "columns": []}
+    headers = rows[0]
+    data_rows = rows[1:]
+    columns = []
+    for idx, name in enumerate(headers):
+        values = [(r[idx].strip() if idx < len(r) else "") for r in data_rows]
+        null_count = sum(1 for v in values if v.lower() in ("", "null", "na", "n/a", "none"))
+        numbers = []
+        numeric = True
+        for v in values:
+            if v.lower() in ("", "null", "na", "n/a", "none"):
+                continue
+            try:
+                numbers.append(float(v))
+            except ValueError:
+                numeric = False
+                break
+        columns.append({
+            "name": name,
+            "nullCount": null_count,
+            "min": min(numbers) if numeric and numbers else None,
+            "max": max(numbers) if numeric and numbers else None,
+        })
+    return {"totalRows": len(data_rows), "columnCount": len(headers), "columns": columns}
 
 
 class WorkspaceManager:
@@ -239,6 +270,7 @@ class WorkspaceManager:
             "encoding": "utf-8",
             "size": size,
             "truncated": truncated,
+            "csvSummary": summarize_csv(text, chr(9) if ext == ".tsv" else ",") if ext in (".csv", ".tsv") else None,
             "content": text,
         }
 
