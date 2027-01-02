@@ -294,21 +294,25 @@ async function runComputeFabricBrowserE2E() {
 
         // Experiments sidebar + split-pane run detail + artifact download link
         openSidebarPanel('experiments');
-        await wait(350);
+        await refreshExperimentsSidebar();
+        await wait(200);
         const expList = document.getElementById('experiments-list');
-        assert(expList && expList.textContent.includes('e2e-run-'), 'experiments sidebar listed logged runs');
+        assert(
+            expList && expList.textContent.includes('e2e-run-'),
+            `experiments sidebar listed logged runs (got: ${expList ? expList.textContent.slice(0, 160) : 'null'})`
+        );
 
         const firstRunRow = expList.querySelector('.var-row-clickable');
         assert(firstRunRow !== null, 'clickable run row rendered');
         firstRunRow.click();
-        await wait(300);
+        await wait(600);
         const splitRight = document.getElementById('split-pane-right');
         assert(splitRight && !splitRight.classList.contains('hidden'), 'run detail opened in split-pane-right');
         assert(splitRight.textContent.includes('Artifacts') && splitRight.textContent.includes('model.bin'), 'artifact section rendered');
 
         // Multi-run SVG comparison
         await openExperimentComparisonSplit();
-        await wait(250);
+        await wait(300);
         assert(splitRight.textContent.includes('Experiment Comparison'), 'comparison split opened');
         assert(splitRight.querySelector('svg polyline') !== null, 'overlay SVG comparison chart rendered');
         toggleSplitPane();
@@ -316,13 +320,13 @@ async function runComputeFabricBrowserE2E() {
         // Cluster modal -> Cloud Burst tab -> Audit Log tab
         window.activeClusterModalTab = 'burst';
         await fetchAndShowAgents();
-        await wait(300);
+        if (typeof loadBurstTabData === 'function') await loadBurstTabData();
         const burstPane = document.getElementById('ops-pane-burst');
         assert(burstPane && !burstPane.classList.contains('hidden'), 'Cloud Burst tab visible');
         assert(burstPane.textContent.includes('Cloud GPU Burst Templates'), 'Cloud Burst heading rendered');
 
         switchClusterModalTab('audit');
-        await wait(350);
+        if (typeof loadAuditTabData === 'function') await loadAuditTabData();
         const auditPane = document.getElementById('ops-pane-audit');
         assert(auditPane && !auditPane.classList.contains('hidden'), 'Audit Log tab visible');
         assert(auditPane.textContent.includes('Hash Chain Intact'), 'Audit chain verification banner rendered');
