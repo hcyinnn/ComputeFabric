@@ -3477,9 +3477,18 @@ app.post('/experiments', authMiddleware, (req: Request, res: Response) => {
   res.json({ status: 'success', experiment: exp });
 });
 
+function parseRunQuery(req: Request<any>) {
+  return {
+    status: req.query.status ? String(req.query.status).trim() : undefined,
+    search: req.query.search ? String(req.query.search).trim() : undefined,
+    tag: req.query.tag ? String(req.query.tag).trim() : undefined,
+    offset: Math.max(0, Math.trunc(Number(req.query.offset || 0)) || 0),
+  };
+}
+
 app.get('/experiments/:id/runs', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
   const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
-  const runs = store.listExperimentRuns(String(req.params.id || '').trim(), limit);
+  const runs = store.listExperimentRuns(String(req.params.id || '').trim(), limit, parseRunQuery(req));
   res.json({ status: 'success', runs });
 });
 
@@ -3550,7 +3559,7 @@ app.get('/experiments/:id/export', authMiddleware, (req: Request<{ id: string }>
 app.get('/runs', authMiddleware, (req: Request, res: Response) => {
   const exp = req.query.experiment ? String(req.query.experiment).trim() : undefined;
   const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 500);
-  res.json({ status: 'success', runs: store.listExperimentRuns(exp, limit) });
+  res.json({ status: 'success', runs: store.listExperimentRuns(exp, limit, parseRunQuery(req)) });
 });
 
 app.get('/runs/:runId', authMiddleware, (req: Request<{ runId: string }>, res: Response) => {

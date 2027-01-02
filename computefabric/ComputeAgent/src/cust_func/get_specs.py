@@ -145,7 +145,62 @@ def _filter_gpus_by_cuda_visible_devices(gpus: list) -> list:
     return selected
 
 
-def _detect_gpus():
+def _parse_rocm_csv(text):
+    gpus = []
+    for line in (text or '').splitlines():
+        parts = [p.strip() for p in line.split(',')]
+        if len(parts) < 4:
+            continue
+        dev = parts[0].lower()
+        if not (dev.isdigit() or (dev.startswith("card") and dev[4:].isdigit())):
+            continue
+        raw_total = _parse_int_mb(parts[2])
+        raw_used = _parse_int_mb(parts[3])
+        # rocm-smi --showmeminfo vram --csv reports bytes on ROCm 5/6; normalize large byte counts to MB
+        if raw_total > 10 * 1024 * 1024:
+            total = raw_total // (1024 * 1024)
+            used = raw_used // (1024 * 1024)
+        else:
+            total = raw_total
+            used = raw_used
+        gpus.append({"name": parts[1] or "AMD GPU", "memoryTotalMB": total, "memoryFreeMB": max(0, total - used), "vendor": "AMD"})
+    return gpus
+
+
+def _detect_rocm_gpus():
+    smi = shutil.which("rocm-smi")
+    if not smi:
+        return []
+    try:
+        out = subprocess.check_output([smi, "--showproductname", "--showmeminfo", "vram", "--csv"], stderr=subprocess.DEVNULL, timeout=3).decode("utf-8", errors="ignore")
+        return _parse_rocm_csv(out)
+    except Exception:
+        return []
+
+
+def _parse_apple_profiler(data):
+    gpus = []
+    for item in (data or {}).get("SPDisplaysDataType", []):
+        name = item.get("sppci_model") or item.get("_name") or "Apple GPU"
+        vram = str(item.get("spdisplays_vram") or item.get("spdisplays_vram_shared") or "")
+        m = re.search(r"([0-9.]+)\s*(GB|MB)", vram, re.I)
+        total = int(float(m.group(1)) * (1024 if m.group(2).upper() == "GB" else 1)) if m else 0
+        gpus.append({"name": name, "memoryTotalMB": total, "memoryFreeMB": total, "vendor": "Apple"})
+    return gpus
+
+
+def _detect_apple_gpus():
+    if platform.system() != "Darwin":
+        return []
+    try:
+        import json as _json
+        out = subprocess.check_output(["system_profiler", "SPDisplaysDataType", "-json"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+        return _parse_apple_profiler(_json.loads(out))
+    except Exception:
+        return []
+
+
+def _detect_nvidia_gpus():
     """Detect NVIDIA GPUs via nvidia-smi (with pynvml fallback), respecting CUDA_VISIBLE_DEVICES."""
     smi = _find_nvidia_smi()
     if smi:
@@ -202,6 +257,13 @@ def _detect_gpus():
             pynvml.nvmlShutdown()
     except Exception:
         return []
+
+
+def _detect_gpus():
+    gpus = _detect_nvidia_gpus()
+    for g in gpus:
+        g.setdefault("vendor", "NVIDIA")
+    return gpus + _detect_rocm_gpus() + _detect_apple_gpus()
 
 
 def _get_storage_info():

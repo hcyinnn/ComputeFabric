@@ -1238,18 +1238,40 @@ export class SqliteStateStore {
     };
   }
 
-  listExperimentRuns(experimentIdOrName?: string, limit = 100) {
+  listExperimentRuns(
+    experimentIdOrName?: string,
+    limit = 100,
+    options: { status?: string; search?: string; tag?: string; offset?: number } = {}
+  ) {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.status) { conditions.push('status = ?'); params.push(options.status); }
+    if (options.search) { conditions.push('(name LIKE ? OR params_json LIKE ?)'); params.push(`%${options.search}%`, `%${options.search}%`); }
+    if (options.tag) {
+      const sep = options.tag.indexOf(':');
+      if (sep > 0) {
+        const k = options.tag.slice(0, sep).trim();
+        const v = options.tag.slice(sep + 1).trim();
+        if (/^[A-Za-z0-9._-]{1,64}$/.test(k)) {
+          conditions.push('CAST(json_extract(tags_json, ?) AS TEXT) = ?');
+          params.push(`$."${k}"`, v);
+        }
+      }
+    }
+    const offset = Math.max(0, Math.trunc(options.offset || 0));
+    const where = conditions.length ? ` AND ${conditions.join(' AND ')}` : '';
+    const whereAll = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
     let rows: Array<any>;
     if (experimentIdOrName) {
       const exp = this.getExperimentByIdOrName(experimentIdOrName);
       if (!exp) return [];
       rows = this.db
-        .prepare('SELECT id FROM experiment_runs WHERE experiment_id = ? ORDER BY started_at DESC LIMIT ?')
-        .all(exp.id, limit) as Array<any>;
+        .prepare(`SELECT id FROM experiment_runs WHERE experiment_id = ?${where} ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+        .all(exp.id, ...params, limit, offset) as Array<any>;
     } else {
       rows = this.db
-        .prepare('SELECT id FROM experiment_runs ORDER BY started_at DESC LIMIT ?')
-        .all(limit) as Array<any>;
+        .prepare(`SELECT id FROM experiment_runs${whereAll} ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+        .all(...params, limit, offset) as Array<any>;
     }
     return rows.map((r) => this.getExperimentRun(r.id)).filter(Boolean) as Array<NonNullable<ReturnType<SqliteStateStore['getExperimentRun']>>>;
   }
