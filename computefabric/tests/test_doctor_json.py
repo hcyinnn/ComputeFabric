@@ -9,9 +9,13 @@ from unittest import mock
 
 SRC = Path(__file__).resolve().parents[1] / "ComputeAgent" / "src"
 sys.path.insert(0, str(SRC))
-spec = importlib.util.spec_from_file_location("cf_cli", SRC / "cli.py")
-cli = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cli)
+try:
+    spec = importlib.util.spec_from_file_location("cf_cli_test", SRC / "cli.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+finally:
+    if str(SRC) in sys.path:
+        sys.path.remove(str(SRC))
 
 SPECS = {
     "CPU": {"brand": "Test CPU", "physicalCores": 4},
