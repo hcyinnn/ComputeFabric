@@ -783,6 +783,9 @@ async function openWorkspaceFile(relPath) {
                 mime: data.mime,
                 encoding: data.encoding,
                 content: data.content,
+            size: data.size,
+            truncated: data.truncated,
+            csvSummary: data.csvSummary,
                 isDirty: false,
             };
             workspaceTabs.push(newTab);
@@ -1417,15 +1420,61 @@ function showNotebookCanvasView() {
     document.getElementById('file-viewer-pane')?.classList.add('hidden');
 }
 
-function renderCsvTableHtml(csvText) {
-    const lines = csvText.trim().split(/\r?\n/).slice(0, 200);
-    if (lines.length === 0) return '<div class="sidebar-empty">Empty CSV</div>';
-    const parseRow = (line) => line.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
-    const headers = parseRow(lines[0]);
-    const rows = lines.slice(1).map(parseRow);
+window._csvPreviewStore = window._csvPreviewStore || {};
+window._csvPreviewSeq = window._csvPreviewSeq || 0;
+
+function _parseDelimitedLine(line, delimiter = ',') {
+    const out = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+                cur += '"';
+                i++;
+            } else {
+                inQuotes = !inQuotes;
+            }
+        } else if (ch === delimiter && !inQuotes) {
+            out.push(cur.trim());
+            cur = '';
+        } else {
+            cur += ch;
+        }
+    }
+    out.push(cur.trim());
+    return out;
+}
+
+function renderCsvPreviewPage(previewId, page) {
+    const entry = window._csvPreviewStore && window._csvPreviewStore[previewId];
+    if (!entry) return '';
+    return renderCsvTableHtml(entry.csvText, page, entry.meta, previewId);
+}
+
+function renderCsvTableHtml(csvText, page = 0, meta = null, existingId = null) {
+    const previewId = existingId || `csvprev_${++window._csvPreviewSeq}`;
+    window._csvPreviewStore[previewId] = { csvText, meta };
+    const delim = meta && meta.ext === '.tsv' ? '\t' : ',';
+    const trimmed = String(csvText || '').trim();
+    if (!trimmed) return '<div class="sidebar-empty">Empty CSV</div>';
+    const lines = trimmed.split(/\r?\n/);
+    const pageSize = 100;
+    const totalPages = Math.max(1, Math.ceil(Math.max(0, lines.length - 1) / pageSize));
+    page = Math.min(Math.max(0, page), totalPages - 1);
+    const headers = _parseDelimitedLine(lines[0], delim);
+    const rows = lines.slice(1 + page * pageSize, 1 + (page + 1) * pageSize).map(l => _parseDelimitedLine(l, delim));
+    const summary = meta && meta.csvSummary ? meta.csvSummary : null;
+    const totalRows = summary ? summary.totalRows : Math.max(0, lines.length - 1);
+    const columnCount = summary ? summary.columnCount : headers.length;
+    const statsHtml = summary ? summary.columns.map(c => `<span class="var-type">${escapeHtml(c.name)}: nulls ${c.nullCount}${c.min !== null ? `, min ${c.min}, max ${c.max}` : ''}</span>`).join(' ') : '';
+    const headerStrip = `<div class="csv-summary-strip">${totalRows} rows &middot; ${columnCount} columns${meta && meta.size != null ? ` &middot; ${escapeHtml(formatFileSize(meta.size))}` : ''}${meta && meta.truncated ? ' &middot; <strong>Truncated preview</strong>' : ''}<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${statsHtml}</div></div>`;
+    const pidArg = escapeHtml(JSON.stringify(previewId));
+    const pager = `<div class="csv-pager"><button type="button" class="mini-btn" ${page <= 0 ? 'disabled' : ''} onclick="this.closest('.csv-table-wrap').outerHTML = renderCsvPreviewPage(${pidArg}, ${page - 1})">Previous</button> Page ${page + 1} of ${totalPages} <button type="button" class="mini-btn" ${page >= totalPages - 1 ? 'disabled' : ''} onclick="this.closest('.csv-table-wrap').outerHTML = renderCsvPreviewPage(${pidArg}, ${page + 1})">Next</button></div>`;
     return `
         <div class="csv-table-wrap">
-            <table class="csv-table">
+            ${headerStrip}${pager}<table class="csv-table">
                 <thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
                 <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody>
             </table>
@@ -1437,8 +1486,8 @@ function renderFileViewerMarkup(tab, isSplit = false) {
     if (tab.encoding === 'base64') {
         return `<div class="file-image-preview"><img src="data:${escapeHtml(tab.mime)};base64,${tab.content}" alt="${escapeHtml(tab.title)}" /></div>`;
     }
-    if (tab.ext === '.csv') {
-        return renderCsvTableHtml(tab.content || '');
+    if (tab.ext === '.csv' || tab.ext === '.tsv') {
+        return renderCsvTableHtml(tab.content || '', 0, tab);
     }
     if (tab.ext === '.json' && isSplit) {
         try {
@@ -1675,6 +1724,9 @@ async function openWorkspaceFileInSplit(relPath, event) {
                 mime: data.mime,
                 encoding: data.encoding,
                 content: data.content,
+            size: data.size,
+            truncated: data.truncated,
+            csvSummary: data.csvSummary,
             };
             workspaceTabs.push(existing);
             renderTabBar();

@@ -40,6 +40,8 @@ const opsState = {
     patchCanary: true,
     auditEvents: [],
     auditVerification: null,
+    auditSearch: '',
+    auditOutcome: 'all',
     burstTemplates: [],
     burstBootstrapScript: '',
     burstBootstrapMeta: null,
@@ -825,12 +827,31 @@ async function loadAuditTabData() {
     }
 }
 
+function filteredAuditEvents() {
+    const q = String(opsState.auditSearch || '').trim().toLowerCase();
+    const outcome = opsState.auditOutcome || 'all';
+    return (opsState.auditEvents || []).filter(e => {
+        if (outcome !== 'all' && String(e.outcome || '').toLowerCase() !== outcome) return false;
+        if (!q) return true;
+        return [e.actor, e.role, e.action, e.targetNode, e.resource, e.outcome]
+            .some(v => String(v || '').toLowerCase().includes(q));
+    });
+}
+
+function opsAuditSearchChanged(input) {
+    opsState.auditSearch = input.value;
+    const pos = input.selectionStart;
+    renderAuditTab();
+    const next = document.getElementById('ops-audit-search');
+    if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+}
+
 function renderAuditTab() {
     const pane = document.getElementById('ops-pane-audit');
     if (!pane) return;
     const ver = opsState.auditVerification || { valid: true, checked: 0 };
     const isOk = Boolean(ver.valid);
-    const events = opsState.auditEvents || [];
+    const events = filteredAuditEvents();
 
     const rowsHtml = events.length
         ? events.map(e => `
@@ -844,7 +865,7 @@ function renderAuditTab() {
                 <td><code title="${opsEsc(e.entryHash || '')}">${opsEsc(String(e.entryHash || '').slice(0, 12))}</code></td>
             </tr>
         `).join('')
-        : '<tr><td colspan="7" class="ops-empty">No audit events recorded yet.</td></tr>';
+        : '<tr><td colspan="7" class="ops-empty">No audit events match the current filter.</td></tr>';
 
     pane.innerHTML = `
         <div class="ops-section">
@@ -866,6 +887,13 @@ function renderAuditTab() {
                     ? `Verified ${Number(ver.checked || 0)} event(s). Head digest: <code>${opsEsc(String(ver.headHash || 'GENESIS').slice(0, 20))}</code>`
                     : `Integrity mismatch at sequence #${Number(ver.brokenAtSeq || 0)}!`
                 }
+            </div>
+            <div class="ops-audit-filter-bar">
+                <input id="ops-audit-search" type="search" class="cloud-input ops-flex-1" placeholder="Search actor, action, target/resource..." value="${opsEsc(opsState.auditSearch || '')}" oninput="opsAuditSearchChanged(this)" aria-label="Search audit events" />
+                <select id="ops-audit-outcome" class="ops-select" onchange="opsState.auditOutcome = this.value; renderAuditTab();" aria-label="Filter by outcome">
+                    ${['all', 'ok', 'denied', 'error'].map(o => `<option value="${o}" ${opsState.auditOutcome === o ? 'selected' : ''}>${o === 'all' ? 'All outcomes' : o}</option>`).join('')}
+                </select>
+                <span class="ops-cell-sub">${events.length} of ${(opsState.auditEvents || []).length} events</span>
             </div>
             <div style="overflow:auto;max-height:360px;">
                 <table class="ops-table" style="width:100%;border-collapse:collapse;font-size:12px;">

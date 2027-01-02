@@ -17,9 +17,14 @@
     <a href="#how-computefabric-compares">Compare</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="#quick-start">Quick Start</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#project-roadmap">Roadmap</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 
   <p>
+    <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/actions/workflows/ci.yml"><img src="https://github.com/sRiSh-JaNa-tech/ComputeFabric/actions/workflows/ci.yml/badge.svg" alt="ComputeFabric CI" /></a>
     <a href="https://computefabric.pages.dev/"><img src="https://img.shields.io/badge/Website-computefabric.pages.dev-0284c7?style=flat-square&logo=cloudflarepages&logoColor=white" alt="ComputeFabric Website" /></a>
     <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-34d399?style=flat-square" alt="Release v0.2.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0284c7?style=flat-square" alt="Apache 2.0 License" /></a>
@@ -265,6 +270,26 @@ ComputeFabric/
 ├── computefabric-website/      # Mirror of static showcase & documentation site (ComputeFabric-Website)
 └── docs/assets/                # Architecture diagrams and demo preview assets
 ```
+
+---
+
+## Project Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the full milestone plan. Key upcoming areas:
+
+- **v0.2.0 (Shipped):** Single-file Win/macOS/Linux installers, Cloud Agent packages, SQLite experiment tracking & multi-run comparison, SHA-256 blob store, checkpointed `cf.map()`, `@cf.remote`, `cf.torchrun()`, cloud idle auto-stop, hash-chained audit log, scoped secrets, RBAC, and native TLS/mTLS.
+- **v0.3.0 (Next):** Apple Silicon MPS & AMD ROCm GPU telemetry, direct S3/MinIO/R2 presigned blob transfers, Lambda Labs & GCE burst hooks, paginated CSV/Parquet previews, experiment tag filtering, and headless Chromium E2E CI.
+- **v0.4.0+ (Planned):** Tag-affinity & priority scheduling, lightweight DAG workflow orchestration, OIDC/SSO login, and live historical cluster utilization charts.
+
+---
+
+## Contributing
+
+Contributions are welcome—including from **SWOC**, **GSSoC**, and **Hacktoberfest** participants!
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, testing commands, and PR guidelines.
+- Review our [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md).
+- Browse open [`good first issue`](https://github.com/sRiSh-JaNa-tech/ComputeFabric/labels/good%20first%20issue) and [`help wanted`](https://github.com/sRiSh-JaNa-tech/ComputeFabric/labels/help%20wanted) issues to get started.
 
 ---
 
