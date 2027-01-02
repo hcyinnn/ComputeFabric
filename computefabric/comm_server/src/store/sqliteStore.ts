@@ -1247,7 +1247,17 @@ export class SqliteStateStore {
     const params: Array<string | number> = [];
     if (options.status) { conditions.push('status = ?'); params.push(options.status); }
     if (options.search) { conditions.push('(name LIKE ? OR params_json LIKE ?)'); params.push(`%${options.search}%`, `%${options.search}%`); }
-    if (options.tag) { const sep = options.tag.indexOf(':'); if (sep > 0) { const k = options.tag.slice(0, sep); const v = options.tag.slice(sep + 1); conditions.push('json_extract(tags_json, ?) = ?'); params.push(`$."${k.replace(/"/g, '')}"`, v); } }
+    if (options.tag) {
+      const sep = options.tag.indexOf(':');
+      if (sep > 0) {
+        const k = options.tag.slice(0, sep).trim();
+        const v = options.tag.slice(sep + 1).trim();
+        if (/^[A-Za-z0-9._-]{1,64}$/.test(k)) {
+          conditions.push('CAST(json_extract(tags_json, ?) AS TEXT) = ?');
+          params.push(`$."${k}"`, v);
+        }
+      }
+    }
     const offset = Math.max(0, Math.trunc(options.offset || 0));
     const where = conditions.length ? ` AND ${conditions.join(' AND ')}` : '';
     const whereAll = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';

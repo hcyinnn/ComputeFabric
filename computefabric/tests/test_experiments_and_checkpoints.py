@@ -179,6 +179,29 @@ class TestExperimentsAndCheckpoints(unittest.TestCase):
         res2 = self.rt.map(_must_not_run, [1, 2, 3, 4], chunk_size=1, checkpoint_id=cp_id, resume=True, timeout=20)
         self.assertEqual(res2, [1, 8, 27, 64])
 
+    def test_04_runs_filter_by_status_search_tag_and_offset(self):
+        with self.rt.start_run(experiment="filter-exp", name="alpha-run", params={"arch": "vit"}, tags={"env": "prod"}):
+            pass
+        with self.rt.start_run(experiment="filter-exp", name="beta-run", params={"arch": "cnn"}, tags={"env": "staging"}):
+            pass
+        req = urllib.request.Request(
+            f"{self.base_url}/runs?experiment=filter-exp&status=finished&tag=env:prod&search=vit",
+            headers={"X-CF-Token": self.token},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        runs = data.get("runs") or []
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["name"], "alpha-run")
+
+        req_page = urllib.request.Request(
+            f"{self.base_url}/runs?experiment=filter-exp&limit=1&offset=1",
+            headers={"X-CF-Token": self.token},
+        )
+        with urllib.request.urlopen(req_page, timeout=5) as resp:
+            page_data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(len(page_data.get("runs") or []), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

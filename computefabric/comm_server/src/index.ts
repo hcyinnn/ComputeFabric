@@ -3477,7 +3477,7 @@ app.post('/experiments', authMiddleware, (req: Request, res: Response) => {
   res.json({ status: 'success', experiment: exp });
 });
 
-function parseRunQuery(req: Request) {
+function parseRunQuery(req: Request<any>) {
   return {
     status: req.query.status ? String(req.query.status).trim() : undefined,
     search: req.query.search ? String(req.query.search).trim() : undefined,

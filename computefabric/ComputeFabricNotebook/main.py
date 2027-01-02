@@ -1830,7 +1830,6 @@ def api_experiment_export(exp_id):
         return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
 
 
-@app.route("/api/runs", methods=["GET"])
 def _run_query_params():
     params = {"limit": request.args.get("limit", "100")}
     for key in ("experiment", "status", "search", "tag", "offset"):
@@ -1839,11 +1838,9 @@ def _run_query_params():
     return params
 
 
+@app.route("/api/runs", methods=["GET"])
 def api_runs_list():
-    params = {"limit": request.args.get("limit", "100")}
-    if True:
-        params = _run_query_params()
-    return _proxy_comm("GET", "/runs", params=params)
+    return _proxy_comm("GET", "/runs", params=_run_query_params())
 
 
 @app.route("/api/runs/<run_id>", methods=["GET", "PATCH", "DELETE"])
