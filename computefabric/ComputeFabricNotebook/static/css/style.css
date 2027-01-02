@@ -3587,14 +3587,6 @@ li.CodeMirror-hint-active {
 
 .ops-head-meta,
 .ops-summary-chips,
-.ops-audit-filter-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
 .ops-toolbar-left,
 .ops-toolbar-right,
 .ops-row-actions {
@@ -3602,6 +3594,14 @@ li.CodeMirror-hint-active {
     align-items: center;
     gap: 7px;
     flex-wrap: wrap;
+}
+
+.ops-audit-filter-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
 }
 
 .ops-meta-label {
