@@ -149,10 +149,20 @@ def _parse_rocm_csv(text):
     gpus = []
     for line in (text or '').splitlines():
         parts = [p.strip() for p in line.split(',')]
-        if len(parts) < 4 or not parts[0].isdigit():
+        if len(parts) < 4:
             continue
-        total = _parse_int_mb(parts[2])
-        used = _parse_int_mb(parts[3])
+        dev = parts[0].lower()
+        if not (dev.isdigit() or (dev.startswith("card") and dev[4:].isdigit())):
+            continue
+        raw_total = _parse_int_mb(parts[2])
+        raw_used = _parse_int_mb(parts[3])
+        # rocm-smi --showmeminfo vram --csv reports bytes on ROCm 5/6; normalize large byte counts to MB
+        if raw_total > 10 * 1024 * 1024:
+            total = raw_total // (1024 * 1024)
+            used = raw_used // (1024 * 1024)
+        else:
+            total = raw_total
+            used = raw_used
         gpus.append({"name": parts[1] or "AMD GPU", "memoryTotalMB": total, "memoryFreeMB": max(0, total - used), "vendor": "AMD"})
     return gpus
 
