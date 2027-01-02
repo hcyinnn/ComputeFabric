@@ -2150,7 +2150,7 @@ function _buildRunMetricSparklineSvg(history) {
 }
 
 async function copyArtifactRef(sha256) {
-    const snippet = `cf.get_blob("${sha256}")`;
+    const snippet = `cf.get_blob(${JSON.stringify(String(sha256 || ""))})`;
     try {
         await navigator.clipboard.writeText(snippet);
         showToast(`Copied ${snippet}`, 'success');

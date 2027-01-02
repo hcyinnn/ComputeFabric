@@ -3587,19 +3587,6 @@ li.CodeMirror-hint-active {
 
 .ops-head-meta,
 .ops-summary-chips,
-.artifact-type-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  vertical-align: middle;
-}
-
 .ops-toolbar-left,
 .ops-toolbar-right,
 .ops-row-actions {
@@ -3607,6 +3594,19 @@ li.CodeMirror-hint-active {
     align-items: center;
     gap: 7px;
     flex-wrap: wrap;
+}
+
+.artifact-type-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    vertical-align: middle;
 }
 
 .ops-meta-label {
